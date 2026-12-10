@@ -28,7 +28,6 @@ sample_data/
 crash.log
 
 # 本地工具与编辑器配置
-.workbuddy/
 .idea/
 .vscode/
 
