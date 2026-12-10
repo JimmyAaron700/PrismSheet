@@ -1,0 +1,173 @@
+# -*- coding: utf-8 -*-
+"""独立终审发现的边界回归：旧版 XLS、空行、长名称与来源列冲突。
+
+运行：.venv\Scripts\python.exe tests\test_final_audit.py
+仅使用项目运行时依赖与标准库 unittest。
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from openpyxl import Workbook, load_workbook
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from core.common import (  # noqa: E402
+    FILENAME_MAX,
+    PrismSheetError,
+    sanitize_filename,
+)
+from core.merger import MergeOptions, merge_files  # noqa: E402
+from core.renamer import STATUS_ERROR, RenameRules, build_plan, execute_plan  # noqa: E402
+from core.sheet_scan import scan_xls_structure  # noqa: E402
+from core.splitter import MODE_FILES, MODE_SHEETS, SplitOptions, split_file  # noqa: E402
+
+
+class FinalAuditTests(unittest.TestCase):
+    def setUp(self) -> None:
+        base = os.environ.get("PRISMSHEET_TEST_TMP", "").strip()
+        if base:
+            Path(base).mkdir(parents=True, exist_ok=True)
+        self.root = Path(tempfile.mkdtemp(prefix="prismsheet_audit_", dir=base or None))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def save_book(self, name: str, headers, rows) -> Path:
+        path = self.root / name
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "数据"
+        ws.append(list(headers))
+        for row in rows:
+            ws.append(list(row))
+        wb.save(path)
+        wb.close()
+        return path
+
+    @mock.patch("xlrd.open_workbook")
+    def test_xls_scan_enables_merged_cell_records(self, open_workbook) -> None:
+        book = mock.Mock()
+        book.sheet_names.return_value = ["数据"]
+        sheet = book.sheet_by_name.return_value
+        sheet.merged_cells = [(1, 3, 1, 2)]  # B2:B3，xlrd 行号上界为开区间
+        sheet.nrows = 3
+        sheet.row_types.return_value = [2]  # XL_CELL_NUMBER：非空
+        open_workbook.return_value = book
+
+        structure = scan_xls_structure("fake.xls", "数据")
+
+        open_workbook.assert_called_once_with(
+            "fake.xls", on_demand=True, formatting_info=True
+        )
+        self.assertEqual(structure.merged, [(2, 3, 2, 2)])
+        self.assertEqual(structure.nonblank_rows, [1, 2, 3])
+        book.release_resources.assert_called_once_with()
+        book.sheet_by_name.assert_called_once_with("数据")
+
+    def test_fast_split_inherits_merges_after_leading_blank_row(self) -> None:
+        source = self.root / "leading_blank.xlsx"
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "数据"
+        ws.append(["编号", "区域"])
+        ws.append([None, None])  # 首条数据前的整行空值也必须保留并对齐
+        ws.append(["S1", "浦东"])
+        ws.append(["S2", None])
+        ws.append(["S3", None])
+        ws.merge_cells("B3:B4")
+        wb.save(source)
+        wb.close()
+
+        for keep_style in (False, True):
+            with self.subTest(keep_style=keep_style):
+                result = split_file(
+                    SplitOptions(
+                        source_path=str(source),
+                        sheet_name="数据",
+                        split_column="区域",
+                        mode=MODE_SHEETS,
+                        keep_style=keep_style,
+                        output_path=str(self.root / f"leading_{keep_style}.xlsx"),
+                    )
+                )
+                self.assertEqual(result.rows_by_group, {"未分类": 2, "浦东": 2})
+                self.assertEqual(result.inherited_rows, 1)
+                self.assertEqual(result.rows_total, 4)
+
+    def test_long_dotted_group_value_cannot_bypass_filename_limit(self) -> None:
+        value = "编号." + "长" * 300
+        self.assertLessEqual(len(sanitize_filename(value)), FILENAME_MAX)
+        source = self.save_book("long_group.xlsx", ["编号", "分组"], [["S1", value]])
+
+        for keep_style in (False, True):
+            with self.subTest(keep_style=keep_style):
+                result = split_file(
+                    SplitOptions(
+                        source_path=str(source),
+                        sheet_name="数据",
+                        split_column="分组",
+                        mode=MODE_FILES,
+                        keep_style=keep_style,
+                        output_dir=str(self.root / f"long_{keep_style}"),
+                    )
+                )
+                self.assertEqual(result.rows_total, 1)
+                self.assertEqual(len(result.outputs), 1)
+                self.assertTrue(os.path.isfile(result.outputs[0]))
+                self.assertLessEqual(len(os.path.basename(result.outputs[0])), FILENAME_MAX + 5)
+                self.assertLessEqual(len(os.path.abspath(result.outputs[0])), 259)
+
+    def test_rename_rejects_trailing_dot_or_space_instead_of_fake_success(self) -> None:
+        source = self.root / "plain"
+        source.write_text("original", encoding="utf-8")
+
+        for suffix in (".", " ", ". "):
+            with self.subTest(suffix=suffix):
+                plan = build_plan([str(source)], RenameRules(suffix=suffix))
+                self.assertEqual(plan[0].status, STATUS_ERROR)
+                self.assertIn("结尾", plan[0].message)
+                result = execute_plan(plan)
+                self.assertEqual(result.renamed, 0)
+                self.assertTrue(source.is_file())
+                self.assertEqual(source.read_text(encoding="utf-8"), "original")
+
+    def test_source_column_collision_never_overwrites_or_duplicates(self) -> None:
+        source = self.save_book(
+            "source_collision.xlsx",
+            ["单号", "来源文件名"],
+            [["S1", "原始来源"]],
+        )
+
+        for keep_style in (False, True):
+            with self.subTest(keep_style=keep_style):
+                output = self.root / f"collision_{keep_style}.xlsx"
+                with self.assertRaisesRegex(PrismSheetError, "重名") as caught:
+                    merge_files(
+                        MergeOptions(
+                            files=[str(source)],
+                            output_path=str(output),
+                            keep_style=keep_style,
+                            add_source_column=True,
+                        )
+                    )
+                self.assertIn("来源文件名", str(caught.exception))
+                self.assertFalse(output.exists())
+                wb = load_workbook(source, read_only=True)
+                try:
+                    self.assertEqual(wb.active["B2"].value, "原始来源")
+                finally:
+                    wb.close()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
