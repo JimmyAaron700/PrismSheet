@@ -1,0 +1,38 @@
+# Python 虚拟环境与字节码
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# 构建与发布产物
+build/
+dist/
+*.spec
+!PrismSheet.spec
+*.spec.bak
+*.spec.tmp
+
+# 测试、覆盖率与工具缓存
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+test_tmp/
+tests/tmp*/
+sample_data/
+
+# PrismSheet 运行/测试临时文件
+.prismsheet_out_*
+.prismsheet_tmp_*
+crash.log
+
+# 本地工具与编辑器配置
+.workbuddy/
+.idea/
+.vscode/
+
+# 操作系统生成文件
+Thumbs.db
+Desktop.ini
+.DS_Store

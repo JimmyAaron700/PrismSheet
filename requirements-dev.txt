@@ -1,0 +1,4 @@
+# PrismSheet 开发 / 打包依赖（仅在本机打包或二次开发时需要）
+# 安装：.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+#      build.ps1 会在打包前自动安装本文件与 requirements.txt。
+pyinstaller==6.11.1     # 打包为单文件 exe
