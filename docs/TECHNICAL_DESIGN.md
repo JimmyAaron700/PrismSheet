@@ -38,27 +38,30 @@ PrismSheet/
 ├── core/                        # 纯业务逻辑层（不依赖 PySide6，可单测）
 │   ├── __init__.py              # 对外导出 API
 │   ├── common.py                # 异常体系 / 文件真实格式嗅探 / 路径清洗 / 文件收集 / 读取兼容层 / 原子写出 / Reporter
+│   ├── formula_engine.py        # 纯 Python 安全 Excel 公式求值器（词法+AST，无 eval，防循环/外部引用）
+│   ├── excel_guard.py           # 公式策略审查 / 加密 OLE 识别 / 非法输入清洗 / 智能表头探测 / 拆分预览
 │   ├── style_utils.py           # openpyxl 样式保真拷贝（copy.copy 深拷贝）、合并区域迁移、被切断合并的补齐
 │   ├── sheet_scan.py            # 轻量结构扫描：只读合并区域与非空行（供极速引擎使用）
-│   ├── merger.py                # 模块一：多表合并（4 种组合）
-│   ├── splitter.py              # 模块二：按列拆分（4 种组合，支持纵向合并的分组列）
-│   └── renamer.py               # 模块三：批量重命名（预览计划 + 冲突判定 + 两阶段执行）
+│   ├── merger.py                # 模块一：多表合并（4 种组合 + 全部工作表合并 + 公式策略）
+│   ├── splitter.py              # 模块二：按列拆分（4 种组合 + 纵向合并继承 + 自定义空值名 + 公式策略）
+│   └── renamer.py               # 模块三：批量重命名（预览计划 + 大小写 + 冲突判定 + 两阶段执行 + 安全撤销）
 ├── workers/                     # 异步线程层（QThread + Signal）
 │   ├── signals.py               # WorkerSignals：log / progress / succeeded / failed / cancelled
 │   ├── base.py                  # BaseWorker 模板：Reporter → Signal、异常翻译、协作式取消、终止信号保证
-│   ├── merge_worker.py          # MergeWorker
-│   ├── split_worker.py          # SplitWorker + SheetScanWorker + ColumnScanWorker
+│   ├── merge_worker.py          # MergeWorker + MergeHeaderDetectWorker
+│   ├── split_worker.py          # SplitWorker + SheetScanWorker + ColumnScanWorker + HeaderDetectWorker + SplitPreviewWorker
 │   ├── rename_worker.py         # RenamePreviewWorker + RenameExecuteWorker
 │   └── runner.py                # TaskRunner：调度、忙碌态、结果回调、接力启动、线程安全销毁
 ├── ui/                          # 界面层（只收集参数 + 展示结果）
-│   ├── theme.py                 # 语义设计令牌 + 双主题 QSS + MaterialStyle 选择控件/箭头 + 资源路径
+│   ├── motion.py                # Material 3 动效（涟漪按钮 / 分段胶囊滑动导航 / 无阴影裁切切页 / 海拔动效 / 流光进度条 / 状态呼吸灯）
+│   ├── theme.py                 # 语义设计令牌 + M3 浅色/深色 Bento QSS + MaterialStyle 选择控件/箭头 + 资源路径
 │   ├── settings.py              # QSettings 用户偏好与最近输入目录
-│   ├── drop_list.py             # DropListWidget / SingleFilePicker + 拖拽高亮
-│   ├── widgets.py               # BentoCard / BentoGrid / 响应式滚动区 + 文件输入与日志组件
-│   ├── merge_tab.py             # 模块一页面
-│   ├── split_tab.py             # 模块二页面（含 Sheet/列动态联动、扫描线程关闭等待）
-│   ├── rename_tab.py            # 模块三页面（预览表 + 冲突拦截 + 执行后刷新列表）
-│   └── main_window.py           # QTabWidget + 底部常驻日志 + 全局忙碌态 + 关闭前等待线程
+│   ├── drop_list.py             # DropListWidget / SingleFilePicker + 拖拽高亮 + Ctrl+V 剪贴板路径提取
+│   ├── widgets.py               # BentoCard / BentoGrid / 响应式滚动区 + 文件输入（排序/移序/过滤）与可折叠导出日志组件
+│   ├── merge_tab.py             # 模块一页面（含自动识别表头、全部 Sheet 合并、快捷命名筹码、公式校验）
+│   ├── split_tab.py             # 模块二页面（含 Sheet/列联动、模糊搜索列、自动识别表头、实时分组预览）
+│   ├── rename_tab.py            # 模块三页面（预览表 + 冲突拦截 + 快捷筹码/大小写/实时预览 + 执行后刷新与撤销）
+│   └── main_window.py           # WorkspaceTabs + 底部可折叠日志 + 全局快捷键与忙碌态 + 关闭前等待线程
 ├── scripts/
 │   ├── make_sample_data.py      # 生成演示用 Excel 样本
 │   └── make_icon.py             # 生成多尺寸 .ico（纯 Qt，不需要 Pillow）
@@ -66,7 +69,8 @@ PrismSheet/
 │   ├── test_core.py             # core 层自动化测试（27 个用例 / 264 项断言，自包含造数）
 │   ├── test_edge_cases.py       # 极端脏数据回归（6 个用例，含双引擎子场景）
 │   ├── test_final_audit.py      # 独立终审边界回归（5 个用例，含双引擎子场景）
-│   └── test_ui_smoke.py         # UI 冒烟测试（260 项断言，含 Bento 重排、遮挡、Material 控件与完整业务流程）
+│   ├── test_formula_and_validation.py  # 公式求值/拦截、非法输入清洗、全部工作表合并与安全撤销回归（10 个用例）
+│   └── test_ui_smoke.py         # UI 冒烟测试（297 项断言，含 Bento 重排、遮挡、M3 动效、Material 控件与完整业务流程）
 ├── build/                       # PyInstaller 分析缓存与中间文件（自动生成）
 ├── dist/                        # 打包产物 PrismSheet.exe
 └── docs/
@@ -220,25 +224,30 @@ WPS、网页导出经常把 xlsx 内容存成 `.xls`（或反过来）。只看�
    合并时只要输入含 `.xls`，就自动降级为纯数据模式并输出日志
    `.xls 暂不支持原样式保留，将自动降级为纯数据模式或请先另存为 .xlsx`。
 2. **`.xlsm` 宏会丢失**。输出统一为 `.xlsx`，VBA 工程不保留。
-3. **公式按缓存值处理**。`data_only=True` 读取的是 Excel 上次保存的计算结果；
-   若文件由脚本生成且从未被 Excel 打开过，公式单元格会是空值。
-4. **条件格式 / 数据验证 / 图表 / 图片 / 批注 / 超链接不保留**。保真模式只覆盖
+3. **公式本地安全求值与错误拦截**：`core/excel_guard.py` 先通过流式 XML 扫描识别工作表中的 `<f>` 与 `t="e"` 错误单元格（`.xls` 则检查 `XL_CELL_ERROR`）。
+   - 优先使用 Excel 已保存的缓存值；对于缺少缓存的公式，调用 `core/formula_engine.py`（纯 Python 词法+递归下降 AST 求值，无 `eval`/`exec`，限制最大深度 64、最大步数 25000，支持常用数学/聚合/逻辑/文本/查找/日期函数及跨表引用）计算实际结果并注入读写流水线；
+   - 遇到 `#DIV/0!` / `#REF!` / `#N/A` 等错误单元格、循环引用、外部工作簿链接或未知函数时，按策略执行：默认 `evaluate_or_block` 精确报告坐标并阻止执行（且在合并批处理中不被跳坏文件逻辑吞掉）；`evaluate_or_warn` 写详细告警后继续；`block_all` 严禁任意含公式的工作表。
+4. **表格非法输入与文本注入防护**：
+   - `read_dataframe()` 启用 `keep_default_na=False, na_values=[""]`，保证 `"NA"`、`"NULL"`、`"None"` 等合法业务字符串不被 pandas 误吞为 `NaN`；
+   - 写出阶段（`write_dataframe_to_excel()` 与 `style_utils.copy_cell()`）统一通过 `sanitize_cell_value()` 剥离 XML 1.0 非法控制字符、将 `inf` 清空并安全截断超过 32,767 字符的文本，防止触发 `IllegalCharacterError`；同时对以 `=` 开头的纯文本强制设置 `cell.data_type = "s"`，杜绝普通文本（如 `=待核对`）或潜在公式注入串被转成可执行公式；
+   - `is_encrypted_ole()` 识别包含 `EncryptedPackage` / `EncryptionInfo` 流的加密 Office 文档（含加密 `.xlsx`），给出中文解密提示而非误报为损坏文件。
+5. **条件格式 / 数据验证 / 图表 / 图片 / 批注 / 超链接不保留**。保真模式只覆盖
    字体、底色、边框、对齐、数字格式、列宽、行高、合并单元格、冻结窗格、网格线。
-5. **极速模式保留原始文本，数值列谨慎还原**。读取使用 `dtype=object`，避免 pandas
+6. **极速模式保留原始文本，数值列谨慎还原**。读取使用 `dtype=object`，避免 pandas
    把文本 `001234` 或 18 位编号推断成科学计数法；`downcast_integral_floats()` 只对
-   确定全为数值且均为整数的列还原可空整数 `Int64`，避免写出 `1001.0`。
+   确定全为有限数值且均为整数且不溢出 64 位整数范围的列还原可空整数 `Int64`，避免写出 `1001.0`。
    编号仍应先在 Excel/WPS 中存为文本；数值单元格超过约 15 位有效数字的既有精度损失无法恢复。
-6. **模式 A 的列对齐规则**：保真模式下以**首表表头名**为准做映射；
+7. **模式 A 的列对齐规则**：保真模式下以**首表表头名**为准做映射；
    后续表中多出的列会告警并忽略，缺失的列留空并告警；
    若表头完全对不上，则退回按列位置对齐并告警。
    表头重名时会生成全局唯一的列名（`名称`、`名称_2`……且不会与已有的 `名称_2` 撞车）。
    新增“来源文件名”列若与现有列重名，会明确停止任务，极速模式不覆盖原列，保真模式不生成重复表头。
-7. **模式 B 的表头行设置不生效**：保真模式下整表原样复制（含各自标题区）。
-8. **表头行号超出数据范围**：给出中文提示「表头行号 N 超出了工作表的数据范围」，而不是 pandas 的英文异常。
-9. **空行**：数据区中间的整行空值会原样保留（拆分时归入 `未分类`），只有末尾的空行被裁掉。
-10. **异常文件隔离**：批量合并时，空白或损坏 `.xlsx` 逐文件记录错误并跳过；有有效数据时，
+8. **模式 B 的表头行设置不生效**：保真模式下整表原样复制（含各自标题区）。
+9. **表头行号超出数据范围**：给出中文提示「表头行号 N 超出了工作表的数据范围」，而不是 pandas 的英文异常。
+10. **空行**：数据区中间的整行空值会原样保留（拆分时归入 `未分类` 或用户自定义空值名），只有末尾的空行被裁掉。
+11. **异常文件隔离**：批量合并时，空白或损坏 `.xlsx` 逐文件记录错误并跳过（`ExcelFormulaError` 公式拦截除外，直接终止）；有有效数据时，
     仅表头文件也跳过。全部无有效数据则报错并清理临时输出。拆分为单源任务，异常直接提示。
-11. **加密工作簿**：不支持密码破解，需先在 Excel/WPS 中解除保护。
+12. **加密工作簿**：不支持密码破解，需先在 Excel/WPS 中解除保护。
 
 ### 3.4 样式拷贝为什么必须 `copy.copy()`
 
@@ -546,50 +555,52 @@ PrismSheetError                # 基类，UI 层只需捕获它
 
 ---
 
-## 9. 界面主题与 Bento 组件
+## 9. 界面主题、Material Design 3 动效与 Bento 组件
 
-两套主题共享同一份组件 QSS，由 `_build_stylesheet(tokens)` 注入语义令牌，不引入第三方主题库。
-`constructivist` 设置键保持兼容，但现在提供真正的高对比深色表面；浅色主题采用 Material 风格的 Bento 卡片。
+两套主题共享同一套组件 QSS，由 `_build_stylesheet(tokens)` 注入语义令牌，不引入第三方主题库。
+`constructivist` 设置键保持兼容（同时支持 `"dark"` 别名），浅色与深色统一采用 Material Design 3 + Bento 卡片圆角与柔和海拔层级。
 
 | 主题 | 表面与焦点 | 圆角 / 阴影 | 启用方式 |
 | --- | --- | --- | --- |
-| `light`（默认） | 浅灰窗口、白色卡片、品牌红用于主按钮/选中/进度；成功与冲突使用独立语义色 | 卡片 16px、控件 8px；柔和垂直投影 | 默认或顶部「深色主题」按钮返回 |
-| `constructivist` | 深色表面、高对比文字、红色焦点 | 0 圆角、硬边偏移阴影 | 顶部按钮或 `PRISMSHEET_THEME=constructivist` |
+| `light`（默认） | `#F2F4F8` 画布、纯白卡片、品牌红 `#C8102E` 主操作、钴蓝 `#2B5496` 快捷筹码 | 卡片 20px、控件 10px、筹码 14px；悬停抬升投影 | 默认或顶部「浅色主题」按钮返回 |
+| `constructivist` / `dark` | `#101218` 深色画布、`#191D26` 卡片、高对比文字 `#F4F6FA`、亮红 `#FF5C77` 主色 | 统一 20px / 10px / 14px；深色海拔投影 | 顶部「深色主题」按钮或 `PRISMSHEET_THEME=dark` |
 
 ```python
 from ui.theme import apply_theme
-apply_theme(app)                       # Material 浅色 Bento
-apply_theme(app, "constructivist")     # 高对比深色 / 构成主义硬边
+apply_theme(app)                       # Material 3 浅色 Bento
+apply_theme(app, "constructivist")     # Material 3 深色 Bento（兼容别名 dark）
 ```
 
-### 9.1 复用组件与视觉规范
+### 9.1 复用组件与动效规范
 
 | 组件 | 职责 |
 | --- | --- |
-| `BentoCard` | 统一步骤编号徽章、标题、说明、右侧操作区、正文和主题感知阴影；不承载业务逻辑 |
-| `BentoGrid` | 声明式 12 列位置；显式计算坐标、跨行高度和卡片间距；窄屏重排为单列 |
-| `ResponsiveScrollArea` | 驱动网格宽度，按真实最小高度提供纵向滚动，禁止横向裁切 |
-| `FileListPanel` | 复用文件拖拽、筛选、递归、移除和计数；`dragActive` 提供悬停高亮 |
-| `LogPanel` | 统一任务状态、进度、日志和中止反馈；窄区域按钮换行，历史日志随主题重新着色 |
+| `BentoCard` | 统一步骤编号徽章（与标题居中对齐）、标题、说明、右侧操作区、正文与 `CardElevationAnimator` 悬停抬升投影；不承载业务逻辑 |
+| `BentoGrid` | 声明式 12 列位置；提供 `minimum_height_for_width()` 无副作用测高，保留四边 `8px` 阴影留白，窄屏重排为单列 |
+| `ResponsiveScrollArea` | 先按视口宽度计算目标最小高度再同步尺寸，彻底消除宽窄切换时的高度反馈滞后与横向裁切 |
+| `WorkspaceTabs` / `MaterialSegmentedBar` | 顶部 M3 分段胶囊导航，选中指示胶囊 220ms `OutCubic` 平滑滑动；使用独立 `_PageFadeOverlay` 渐隐遮罩切页（不用 `QGraphicsOpacityEffect`，绝不裁切卡片阴影） |
+| `MaterialButton` | 兼容全部 QSS 按钮层级，鼠标按下从点击点扩散 M3 涟漪（Ink Ripple） |
+| `FileListPanel` | 复用文件拖拽、`Ctrl+V` 粘贴、`Delete` 删除、右键菜单、升/降序与按时间排序、上移/下移、关键字过滤与计数 |
+| `LogPanel` | 统一 `StatusPulseDot` 状态呼吸灯、`AnimatedProgressBar` 流光进度条、一键导出日志与 `48px / 152px` 平滑折叠抽屉 |
 | `MaterialStyle` | 用 QPainter 绘制复选框、单选框、下拉与微调框箭头，保留原生命中区域 |
 
-基础节奏：卡片间距 12px，卡片水平内边距 16px；常规按钮高 34px、主按钮高 38px；
-标题/正文/辅助文字形成 23/15/13/12px 层级。按钮分为 Filled、Tonal、Quiet 三种层级，
-预览摘要使用 `idle / success / danger` 状态，日志同步显示“就绪 / 处理中 / 正在中止”。
-主题切换会同步更新卡片阴影、网格测量和滚动范围，不加入妨碍批处理操作的装饰动画。
+设置环境变量 `PRISMSHEET_REDUCE_MOTION=1` 可随时关闭所有动态过渡，降级为即时反馈。
+
+基础节奏：卡片网格四边留白 8px、卡片间距 12px、卡片水平内边距 15px；常规按钮高 32px、主按钮高 36px、筹码按钮高 24px；
+标题/正文/辅助文字形成 22/15/13/12px 层级。按钮分为 Filled、Tonal、Quiet、Chip 四种层级，
+预览摘要与拆分预览条使用 `idle / success / warn / danger` 状态。
 
 ### 9.2 三页网格与响应式规则
 
 | 页面 | 宽屏布局（12 列） | 窄屏阅读顺序 |
 | --- | --- | --- |
-| 合并 | 文件 7 列并跨两行；方式/样式各占右侧 5 列；输出占 12 列 | 文件 → 方式 → 样式 → 输出 |
-| 拆分 | 源文件 12 列；工作表 5 列 + 拆分方式 7 列；输出 12 列 | 源文件 → 工作表 → 方式 → 输出 |
+| 合并 | 文件 7 列并跨两行；方式/样式校验各占右侧 5 列；输出占 12 列 | 文件 → 方式 → 样式校验 → 输出 |
+| 拆分 | 源文件 12 列；工作表与拆分列 6 列 + 拆分方式与校验 6 列；输出占 12 列 | 源文件 → 工作表与列 → 方式校验 → 输出 |
 | 重命名 | 文件 5 列 + 规则 7 列；安全预览 12 列 | 文件 → 规则 → 安全预览 |
 
 网格内容宽度小于 960px 时切换单列。默认 `1240×860` 下三页、两套主题均无需页级滚动；
-最小 `980×680` 下保留纵向滚动且无横向滚动。`BentoGrid` 使用显式坐标而非自动拉伸分配，
-并为卡片设置硬最小高度，避免列表/表格/跨行卡片导致压缩或重叠。
-底部日志宽屏为 160px，宽度不足 640px 时为 200px 并把控制按钮换成两行。
+最小 `980×680` 下保留纵向滚动且无横向滚动与任何控件越界遮挡。
+底部日志宽屏为 152px（折叠态 48px），宽度不足 640px 时为 192px 并把控制按钮换成两行。
 重命名预览表监听视口尺寸变化，原文件名与新文件名列自动均分剩余宽度，状态列保持 120～180px；
 列宽仍可手动拖动调整。
 
@@ -703,15 +714,18 @@ python -m venv .venv
 # 独立终审：5 个用例，覆盖 XLS 合并记录、前置空行、长路径、来源列与假成功改名
 .venv\Scripts\python.exe tests\test_final_audit.py
 
-# UI 冒烟：260 项断言（无头模式，含中文字形、Material 控件、Bento 重排、遮挡检查与完整业务流程）
+# 公式求值/拦截与非法输入防护：10 个用例，覆盖未缓存公式、错误码拦截、文本防注入、控制字符、NA保留、全部Sheet合并与撤销
+.venv\Scripts\python.exe tests\test_formula_and_validation.py
+
+# UI 冒烟：297 项断言（无头模式，含中文字形、Material 控件、M3 动效、Bento 重排、遮挡检查与完整业务流程）
 .venv\Scripts\python.exe tests\test_ui_smoke.py
 
 # 生成演示样本
 .venv\Scripts\python.exe scripts\make_sample_data.py sample_data
 ```
 
-四套测试都**不依赖 pytest**，请使用上述 `.venv` Python 命令直接运行；
-`test_core.py` 与 `test_ui_smoke.py` 使用自带测试入口，`test_edge_cases.py` 与 `test_final_audit.py` 使用标准库 `unittest`。
+五套测试都**不依赖 pytest**，请使用上述 `.venv` Python 命令直接运行；
+`test_core.py` 与 `test_ui_smoke.py` 使用自带测试入口，`test_edge_cases.py`、`test_final_audit.py` 与 `test_formula_and_validation.py` 使用标准库 `unittest`。
 临时文件默认放在系统临时目录；如需指定位置，设置环境变量 `PRISMSHEET_TEST_TMP`：
 
 ```powershell
@@ -730,21 +744,23 @@ $env:PRISMSHEET_TEST_TMP = "$PWD\build\test_tmp"
 | 拆分 | 模式 A / B × 极速 / 保真；空值归入 `未分类`、非法字符清洗、清洗后撞名改名、合并单元格迁移、纵向合并分组列、日期 / 数值分组值 |
 | 重命名 | 前缀 / 后缀 / 替换 / 正则 / 序号叠加；同规则撞名、仅大小写不同、撞上磁盘文件、撞上不改名的文件、不同目录同名不误报；互换、链式、循环、大小写改名；占用失败回滚；正则语法与替换串错误 |
 | 极端脏数据 | 文本前导零与 18 位编号双引擎往返；公式缓存值合并且拆分不悬空；空白/仅表头/0 字节/损坏文件；31 字符同名 Sheet 后缀；跨目录与只读文件重命名 |
-| 其它 | 文件收集边界、扩展名错位、`.xls` 降级、文件占用提示、原子写出、样式深拷贝独立性 |
+| 公式与非法输入 | 未缓存公式本地求值（跨表/表头/常用函数）、公式错误拦截与告警、循环引用/外部引用/未知函数阻止、`=` 文本防转公式、XML 控制字符与超长截断、`"NA"` 保留、加密识别、`.xls` 错误码、表头自动识别、拆分实时预览 |
+| 其它 | 文件收集边界、扩展名错位、`.xls` 降级、文件占用提示、原子写出、样式深拷贝独立性、全部工作表合并、大小写转换与安全撤销 |
 
 ### 11.3 已验证的实测结论
 
-* 合并：极速 / 保真 × 模式 A / B 四种组合全部通过；保真模式确认保留标题区、表头底色、
+* 合并：极速 / 保真 × 模式 A / B 四种组合及「合并全部工作表」全部通过；保真模式确认保留标题区、表头底色、
   粗体、边框、数字格式、列宽、行高、冻结窗格与合并区域。
-* 拆分：空值归入 `未分类`、非法字符替换为 `_`、行数校验（源行数 = 输出行数）、
+* 拆分：空值归入 `未分类`（支持自定义）、非法字符替换为 `_`、行数校验（源行数 = 输出行数）、
   纵向合并的分组值被正确继承。
-* 重命名：冲突拦截、互换 / 链式 / 循环改名、占用失败整体回滚。
+* 重命名：冲突拦截、互换 / 链式 / 循环改名、大小写转换、占用失败整体回滚、执行后安全撤销。
+* 公式与非法输入：未缓存公式自动计算为实际值、错误码精准定位并阻止、`=` 文本保持纯文本、非法控制字符与超长单元格安全清洗。
 * 线程：执行期间按钮禁用、任务失败后按钮恢复、扫描任务不干扰主任务进度条、
   扫描进行中关闭窗口时进程正常退出。
-* 拖拽：真实 `QDropEvent` 模拟拖入文件夹 → 递归扫描 + 去重；进入/离开列表时高亮状态正确切换。
-* 界面：两种主题 × 两种窗口尺寸逐页检查步骤徽章、卡片最小高度、横向裁切、重叠和标题按钮可见性；
+* 拖拽与动效：真实 `QDropEvent` 模拟拖入文件夹 → 递归扫描 + 去重；M3 分段胶囊滑动、按钮涟漪、卡片悬停抬升与日志折叠均通过验证。
+* 界面：两种主题 × 两种窗口尺寸逐页检查步骤徽章基线对齐、卡片投影留白、横向裁切、重叠、子控件越界和标题按钮可见性；
   Material 下拉/微调箭头与复选/单选指示器通过像素级绘制断言，预览表宽度随视口更新，
-  历史日志在主题切换后保持正确对比度，离屏截图显式加载中文字体。
+  历史日志在主题切换后保持正确对比度，离屏截图显式加载中文字体并完成目视核验。
 * 打包：`dist\PrismSheet.exe` 可正常启动并持续运行。
 
 ---
@@ -754,11 +770,9 @@ $env:PRISMSHEET_TEST_TMP = "$PWD\build\test_tmp"
 | 项 | 现状 | 后续可做 |
 | --- | --- | --- |
 | 条件格式 / 数据验证 / 图表 / 图片 / 批注 | 不保留 | 保真模式扩展（openpyxl 支持但耗时高） |
-| 公式 | 读取缓存值 | 增加"保留公式"选项 |
-| 合并模式 B 的多 Sheet 输入 | 每个文件取指定序号的一个 Sheet（其余告警） | 增加"全部 Sheet"选项 |
+| 公式 | 读取缓存值或本地安全求值写入实际值 | 需要时增加"原样保留动态公式"选项 |
 | 超大文件（>100 万行） | 极速模式内存占用高 | 引入分块读取 / 写入（`chunksize` + `ExcelWriter` 追加） |
-| 拆分依据列 | 单列 | 支持多列组合键 |
+| 拆分依据列 | 单列（支持关键字模糊搜索） | 支持多列组合键 |
 | 极速拆分时被切断的其它列合并单元格 | 该格为空（保真模式会补齐） | 需要时改用保真模式 |
-| 重命名 | 仅改名 | 增加"移动到子文件夹" |
-| 日志 | 内存中保留 5000 行 | 增加"导出日志到文件" |
+| 重命名 | 支持前缀/后缀/替换/正则/大小写/序号与撤销 | 增加"移动到子文件夹" |
 | 配置 | `QSettings` 持久化输入/输出目录、窗口几何信息与常用规则 | 需要时增加配置导出/导入 |
