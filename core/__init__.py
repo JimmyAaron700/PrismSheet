@@ -41,6 +41,21 @@ from .common import (
     sanitize_filename,
     save_workbook,
     downcast_integral_floats,
+    write_dataframe_to_excel,
+)
+from .excel_guard import (
+    FORMULA_BLOCK_ALL,
+    FORMULA_EVALUATE_OR_BLOCK,
+    FORMULA_EVALUATE_OR_WARN,
+    FORMULA_POLICIES,
+    ExcelFormulaError,
+    SheetAuditReport,
+    SplitColumnPreview,
+    detect_header_row,
+    inspect_and_resolve_sheet,
+    inspect_split_column,
+    is_encrypted_ole,
+    sanitize_cell_value,
 )
 from .merger import (
     MODE_MULTI_SHEET,
@@ -68,6 +83,7 @@ from .renamer import (
     RenameRules,
     apply_rules,
     build_plan,
+    build_undo_plan,
     execute_plan,
 )
 from . import style_utils
@@ -105,6 +121,20 @@ __all__ = [
     "sanitize_filename",
     "save_workbook",
     "downcast_integral_floats",
+    "write_dataframe_to_excel",
+    # excel_guard
+    "FORMULA_BLOCK_ALL",
+    "FORMULA_EVALUATE_OR_BLOCK",
+    "FORMULA_EVALUATE_OR_WARN",
+    "FORMULA_POLICIES",
+    "ExcelFormulaError",
+    "SheetAuditReport",
+    "SplitColumnPreview",
+    "detect_header_row",
+    "inspect_and_resolve_sheet",
+    "inspect_split_column",
+    "is_encrypted_ole",
+    "sanitize_cell_value",
     # merger
     "MODE_MULTI_SHEET",
     "MODE_SINGLE_SHEET",
@@ -132,6 +162,7 @@ __all__ = [
     "RenameRules",
     "apply_rules",
     "build_plan",
+    "build_undo_plan",
     "execute_plan",
     "style_utils",
 ]

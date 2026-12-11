@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import pandas as pd
 from openpyxl import Workbook
@@ -40,7 +40,9 @@ from .common import (
     resolve_output_path,
     sanitize_filename,
     save_workbook,
+    write_dataframe_to_excel,
 )
+from .excel_guard import FORMULA_EVALUATE_OR_BLOCK, inspect_and_resolve_sheet
 from .merger import XLS_STYLE_HINT
 from .sheet_scan import scan_structure
 from .style_utils import (
@@ -97,6 +99,7 @@ class SplitOptions:
     output_path: str = ""     # 模式 B 输出工作簿
     empty_label: str = EMPTY_KEY_LABEL
     allow_overwrite: bool = False
+    formula_policy: str = FORMULA_EVALUATE_OR_BLOCK
 
 
 @dataclass
@@ -303,7 +306,12 @@ def _ensure_column(df: pd.DataFrame, column: str) -> None:
 def _split_fast(
     options: SplitOptions, source: str, sheet_name: str, reporter: Reporter
 ) -> SplitResult:
-    df = read_dataframe(source, sheet_name, options.header_row)
+    audit = inspect_and_resolve_sheet(
+        source, sheet_name, policy=options.formula_policy, reporter=reporter
+    )
+    df = read_dataframe(
+        source, sheet_name, options.header_row, overrides=audit.overrides
+    )
     reporter.info(f"读取完成：{len(df)} 行 × {len(df.columns)} 列")
 
     _ensure_column(df, options.split_column)
@@ -335,7 +343,12 @@ def _split_fast(
             # 原子写出：单个文件失败时不会留下半截文件
             with atomic_output(target) as tmp:
                 with io_guard(target):
-                    sub.to_excel(tmp, index=False, sheet_name=format_sheet_name(key))
+                    write_dataframe_to_excel(
+                        sub,
+                        tmp,
+                        sheet_name=format_sheet_name(key),
+                        reporter=reporter,
+                    )
 
             result.outputs.append(target)
             result.rows_by_group[key] = int(len(sub))
@@ -356,14 +369,21 @@ def _split_fast(
         with atomic_output(output) as tmp:
             with io_guard(output):
                 with pd.ExcelWriter(tmp, engine="openpyxl") as writer:
-                    for index, (key, sub) in enumerate(groups, start=1):
-                        reporter.check_cancel()
-                        sheet = format_sheet_name(key, used_names)
-                        used_names.append(sheet)
-                        sub.to_excel(writer, sheet_name=sheet, index=False)
-                        result.rows_by_group[key] = int(len(sub))
-                        reporter.info(f"[{index}/{total}] Sheet「{sheet}」← {len(sub)} 行")
-                        reporter.step(index, total)
+                    try:
+                        for index, (key, sub) in enumerate(groups, start=1):
+                            reporter.check_cancel()
+                            sheet = format_sheet_name(key, used_names)
+                            used_names.append(sheet)
+                            write_dataframe_to_excel(
+                                sub, writer, sheet_name=sheet, reporter=reporter
+                            )
+                            result.rows_by_group[key] = int(len(sub))
+                            reporter.info(f"[{index}/{total}] Sheet「{sheet}」← {len(sub)} 行")
+                            reporter.step(index, total)
+                    except BaseException:
+                        if not writer.book.sheetnames:
+                            writer.book.create_sheet("Sheet")
+                        raise
 
         result.outputs.append(output)
 
@@ -399,14 +419,26 @@ def _split_fidelity(
     options: SplitOptions, source: str, sheet_name: str, reporter: Reporter
 ) -> SplitResult:
     header_row = options.header_row
+    audit = inspect_and_resolve_sheet(
+        source, sheet_name, policy=options.formula_policy, reporter=reporter
+    )
+    overrides = audit.overrides
+    sanitized_counter = [0]
+
     src_wb = load_workbook(source)
     batch_wb = None
     try:
         src_ws = src_wb[sheet_name]
 
+        max_col = src_ws.max_column or 0
+        for (r, c) in overrides:
+            if r == header_row and c > max_col:
+                max_col = c
         raw_header = [
-            src_ws.cell(row=header_row, column=c).value
-            for c in range(1, (src_ws.max_column or 0) + 1)
+            overrides[(header_row, c)]
+            if (header_row, c) in overrides
+            else src_ws.cell(row=header_row, column=c).value
+            for c in range(1, max_col + 1)
         ]
         headers = normalize_header(raw_header)
         if options.split_column not in headers:
@@ -415,16 +447,19 @@ def _split_fidelity(
             )
         split_col_index = headers.index(options.split_column) + 1
 
-        last_row = last_non_empty_row(src_ws, header_row + 1)
+        last_row = last_non_empty_row(src_ws, header_row + 1, overrides=overrides)
         if last_row < header_row + 1:
             raise PrismSheetError("没有可拆分的数据行")
 
         # 分组：保留原始行号，便于逐行保真拷贝
         row_keys: Dict[int, str] = {}
         for row in range(header_row + 1, last_row + 1):
-            row_keys[row] = normalize_key(
-                src_ws.cell(row=row, column=split_col_index).value, options.empty_label
+            raw_val = (
+                overrides[(row, split_col_index)]
+                if (row, split_col_index) in overrides
+                else src_ws.cell(row=row, column=split_col_index).value
             )
+            row_keys[row] = normalize_key(raw_val, options.empty_label)
         inherited = _inherit_vertical_merge_keys(
             src_ws, row_keys, split_col_index, header_row, options.empty_label
         )
@@ -460,7 +495,14 @@ def _split_fidelity(
                 try:
                     dst_ws = dst_wb.active
                     dst_ws.title = format_sheet_name(key)
-                    _build_child_sheet(src_ws, dst_ws, rows, header_row)
+                    _build_child_sheet(
+                        src_ws,
+                        dst_ws,
+                        rows,
+                        header_row,
+                        overrides=overrides,
+                        sanitized_counter=sanitized_counter,
+                    )
                     save_workbook(dst_wb, target)
                 finally:
                     dst_wb.close()
@@ -487,7 +529,14 @@ def _split_fidelity(
                 sheet = format_sheet_name(key, used_sheet_names)
                 used_sheet_names.append(sheet)
                 dst_ws = batch_wb.create_sheet(title=sheet)
-                _build_child_sheet(src_ws, dst_ws, rows, header_row)
+                _build_child_sheet(
+                    src_ws,
+                    dst_ws,
+                    rows,
+                    header_row,
+                    overrides=overrides,
+                    sanitized_counter=sanitized_counter,
+                )
 
                 result.rows_by_group[key] = len(rows)
                 reporter.info(f"[{index}/{total}] Sheet「{sheet}」← {len(rows)} 行")
@@ -495,6 +544,9 @@ def _split_fidelity(
 
             save_workbook(batch_wb, output)
             result.outputs.append(output)
+
+        if sanitized_counter[0]:
+            reporter.warn(f"已自动清理 {sanitized_counter[0]} 处表格非法控制字符、超长文本或无限大数值")
 
         result.groups = total
         result.rows_total = sum(result.rows_by_group.values())
@@ -510,16 +562,38 @@ def _split_fidelity(
         src_wb.close()
 
 
-def _build_child_sheet(src_ws, dst_ws, rows: List[int], header_row: int) -> None:
+def _build_child_sheet(
+    src_ws,
+    dst_ws,
+    rows: List[int],
+    header_row: int,
+    overrides: Optional[Dict[Tuple[int, int], Any]] = None,
+    sanitized_counter: Optional[List[int]] = None,
+) -> None:
     """构建一个拆分子表：标题区 + 表头 + 指定数据行，全部保真。"""
     # 1) 标题区与表头（1..header_row）原样拷贝
-    copy_rows(src_ws, dst_ws, 1, header_row, 1)
+    copy_rows(
+        src_ws,
+        dst_ws,
+        1,
+        header_row,
+        1,
+        overrides=overrides,
+        sanitized_counter=sanitized_counter,
+    )
     copy_merged_ranges(src_ws, dst_ws, 1, header_row, 1)
     copy_column_widths(src_ws, dst_ws)
     copy_sheet_view(src_ws, dst_ws)
 
     # 2) 数据行：按原始行号逐行拷贝，保持样式、行高与合并区域
-    row_map = copy_rows_by_index(src_ws, dst_ws, rows, header_row + 1)
+    row_map = copy_rows_by_index(
+        src_ws,
+        dst_ws,
+        rows,
+        header_row + 1,
+        overrides=overrides,
+        sanitized_counter=sanitized_counter,
+    )
     copy_merged_ranges_mapped(src_ws, dst_ws, row_map)
     # 3) 被分组切断的纵向合并区域：用左上角的值补齐，避免子表里出现"看起来是空"的格子
-    fill_broken_merges(src_ws, dst_ws, row_map, header_row)
+    fill_broken_merges(src_ws, dst_ws, row_map, header_row, overrides=overrides)

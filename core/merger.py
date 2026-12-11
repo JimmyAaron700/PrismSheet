@@ -21,7 +21,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 from openpyxl import Workbook
@@ -39,8 +39,15 @@ from .common import (
     load_workbook,
     normalize_header,
     read_dataframe,
+    read_sheet_names,
     resolve_output_path,
     save_workbook,
+    write_dataframe_to_excel,
+)
+from .excel_guard import (
+    FORMULA_EVALUATE_OR_BLOCK,
+    ExcelFormulaError,
+    inspect_and_resolve_sheet,
 )
 from .style_utils import (
     copy_cell_style,
@@ -73,6 +80,8 @@ class MergeOptions:
     sheet_index: int = 0
     output_sheet_name: str = "合并结果"
     allow_overwrite: bool = False
+    formula_policy: str = FORMULA_EVALUATE_OR_BLOCK
+    merge_all_sheets: bool = False
 
 
 @dataclass
@@ -170,47 +179,86 @@ def merge_files(options: MergeOptions, reporter: Optional[Reporter] = None) -> M
 # 极速引擎（pandas）
 # --------------------------------------------------------------------------
 def _read_frames(options: MergeOptions, files: List[str], reporter: Reporter):
-    """逐文件读取 DataFrame，并按需追加"来源文件名"列。"""
+    """逐文件（或逐工作表）读取 DataFrame，并按需追加"来源文件名"列。"""
     frames: List[pd.DataFrame] = []
     read_errors: List[ExcelFileError] = []
+    files_processed = 0
     total = len(files)
     for index, path in enumerate(files, start=1):
         reporter.check_cancel()
         reporter.info(f"读取 [{index}/{total}] {os.path.basename(path)}")
         try:
-            df = read_dataframe(path, options.sheet_index, options.header_row)
+            if options.merge_all_sheets:
+                targets = read_sheet_names(path)
+                if not targets:
+                    raise ExcelFileError(f"{os.path.basename(path)}：工作簿中没有任何工作表")
+            else:
+                targets = [options.sheet_index]
+        except ExcelFormulaError:
+            raise
         except ExcelFileError as exc:
-            # 保持旧版 .xls 的严格错误行为；损坏的 .xlsx 则隔离到当前文件，
-            # 让同批次其它正常文件继续处理。
             if is_xls_file(path):
                 raise
             read_errors.append(exc)
             reporter.error(f"{os.path.basename(path)} 读取失败，已跳过：{exc}")
             reporter.step(index, total)
             continue
-        if df.empty or len(df.columns) == 0:
-            reporter.warn(f"{os.path.basename(path)}：完全空白或没有数据行，已跳过")
-            reporter.step(index, total)
-            continue
-        if options.add_source_column:
-            if options.source_column_name in df.columns:
-                raise PrismSheetError(
-                    f"来源列名称「{options.source_column_name}」与 "
-                    f"{os.path.basename(path)} 的现有列重名，请换一个名称；为避免覆盖原始数据，已停止合并"
+
+        file_had_data = False
+        for target_sheet in targets:
+            try:
+                audit = inspect_and_resolve_sheet(
+                    path,
+                    target_sheet,
+                    policy=options.formula_policy,
+                    reporter=reporter,
                 )
-            df[options.source_column_name] = Path(path).stem
-        frames.append(df)
-        reporter.info(f"    → {len(df)} 行 × {len(df.columns)} 列")
+                df = read_dataframe(
+                    path,
+                    target_sheet,
+                    options.header_row,
+                    overrides=audit.overrides,
+                )
+            except ExcelFormulaError:
+                raise
+            except ExcelFileError as exc:
+                if is_xls_file(path):
+                    raise
+                read_errors.append(exc)
+                reporter.error(f"{os.path.basename(path)} 读取失败，已跳过：{exc}")
+                continue
+            if df.empty or len(df.columns) == 0:
+                sheet_tag = f"[{target_sheet}]" if options.merge_all_sheets else ""
+                reporter.warn(f"{os.path.basename(path)}{sheet_tag}：完全空白或没有数据行，已跳过")
+                continue
+            if options.add_source_column:
+                if options.source_column_name in df.columns:
+                    raise PrismSheetError(
+                        f"来源列名称「{options.source_column_name}」与 "
+                        f"{os.path.basename(path)} 的现有列重名，请换一个名称；为避免覆盖原始数据，已停止合并"
+                    )
+                source_val = (
+                    f"{Path(path).stem} - {target_sheet}"
+                    if options.merge_all_sheets and len(targets) > 1
+                    else Path(path).stem
+                )
+                df[options.source_column_name] = source_val
+            frames.append(df)
+            file_had_data = True
+            reporter.info(f"    → {len(df)} 行 × {len(df.columns)} 列")
+
+        if file_had_data:
+            files_processed += 1
         reporter.step(index, total)
     if not frames and read_errors:
         raise read_errors[0]
-    return frames
+    return frames, files_processed
 
 
 def _merge_single_fast(
     options: MergeOptions, files: List[str], output: str, reporter: Reporter
 ) -> MergeResult:
-    frames = _read_frames(options, files, reporter)
+    frames, files_processed = _read_frames(options, files, reporter)
     if not frames:
         raise ExcelFileError("没有可合并的有效数据行")
     reporter.info("正在纵向拼接…")
@@ -219,15 +267,16 @@ def _merge_single_fast(
     # 原子写出：失败/取消时不会在目标位置留下半截文件
     with atomic_output(output) as tmp:
         with io_guard(output):
-            merged.to_excel(
+            write_dataframe_to_excel(
+                merged,
                 tmp,
-                index=False,
                 sheet_name=format_sheet_name(options.output_sheet_name),
+                reporter=reporter,
             )
 
     return MergeResult(
         output_path=output,
-        files_processed=len(frames),
+        files_processed=files_processed,
         sheets_written=1,
         rows_written=int(len(merged)),
     )
@@ -239,6 +288,7 @@ def _merge_multi_fast(
     total = len(files)
     used_names: List[str] = []
     read_errors: List[ExcelFileError] = []
+    files_processed = 0
     rows = 0
 
     # 原子写出：循环中途失败或被取消时，临时文件会被清理，不留下"缺 Sheet 的半成品"
@@ -249,27 +299,71 @@ def _merge_multi_fast(
                     reporter.check_cancel()
                     reporter.info(f"读取 [{index}/{total}] {os.path.basename(path)}")
                     try:
-                        df = read_dataframe(path, options.sheet_index, options.header_row)
+                        if options.merge_all_sheets:
+                            targets = read_sheet_names(path)
+                            if not targets:
+                                raise ExcelFileError(f"{os.path.basename(path)}：工作簿中没有任何工作表")
+                        else:
+                            targets = [options.sheet_index]
+                    except ExcelFormulaError:
+                        if not writer.book.sheetnames:
+                            writer.book.create_sheet("Sheet")
+                        raise
                     except ExcelFileError as exc:
                         if is_xls_file(path):
+                            if not writer.book.sheetnames:
+                                writer.book.create_sheet("Sheet")
                             raise
                         read_errors.append(exc)
                         reporter.error(f"{os.path.basename(path)} 读取失败，已跳过：{exc}")
                         reporter.step(index, total)
                         continue
-                    if df.empty or len(df.columns) == 0:
-                        # 兼容既有的单文件多 Sheet 场景：仅表头工作簿仍保留表头；
-                        # 批量合并时则跳过它，不增加无数据的 Sheet。
-                        keep_header_only = len(files) == 1 and len(df.columns) > 0
-                        if not keep_header_only:
-                            reporter.warn(f"{os.path.basename(path)}：完全空白或没有数据行，已跳过")
-                            reporter.step(index, total)
+
+                    file_had_sheet = False
+                    for target_sheet in targets:
+                        try:
+                            audit = inspect_and_resolve_sheet(
+                                path,
+                                target_sheet,
+                                policy=options.formula_policy,
+                                reporter=reporter,
+                            )
+                            df = read_dataframe(
+                                path,
+                                target_sheet,
+                                options.header_row,
+                                overrides=audit.overrides,
+                            )
+                        except ExcelFormulaError:
+                            if not writer.book.sheetnames:
+                                writer.book.create_sheet("Sheet")
+                            raise
+                        except ExcelFileError as exc:
+                            if is_xls_file(path):
+                                if not writer.book.sheetnames:
+                                    writer.book.create_sheet("Sheet")
+                                raise
+                            read_errors.append(exc)
+                            reporter.error(f"{os.path.basename(path)} 读取失败，已跳过：{exc}")
                             continue
-                    sheet_name = format_sheet_name(Path(path).stem, used_names)
-                    used_names.append(sheet_name)
-                    df.to_excel(writer, sheet_name=sheet_name, index=False)
-                    rows += len(df)
-                    reporter.info(f"    → Sheet「{sheet_name}」{len(df)} 行")
+                        if df.empty or len(df.columns) == 0:
+                            keep_header_only = len(files) == 1 and len(targets) == 1 and len(df.columns) > 0
+                            if not keep_header_only:
+                                reporter.warn(f"{os.path.basename(path)}：完全空白或没有数据行，已跳过")
+                                continue
+                        raw_sheet_label = (
+                            f"{Path(path).stem} - {target_sheet}"
+                            if options.merge_all_sheets and len(targets) > 1
+                            else Path(path).stem
+                        )
+                        sheet_name = format_sheet_name(raw_sheet_label, used_names)
+                        used_names.append(sheet_name)
+                        write_dataframe_to_excel(df, writer, sheet_name=sheet_name, reporter=reporter)
+                        rows += len(df)
+                        file_had_sheet = True
+                        reporter.info(f"    → Sheet「{sheet_name}」{len(df)} 行")
+                    if file_had_sheet:
+                        files_processed += 1
                     reporter.step(index, total)
                 if not used_names:
                     # 让 ExcelWriter 能正常关闭；随后抛出真正的读取错误，atomic_output
@@ -282,7 +376,7 @@ def _merge_multi_fast(
 
     return MergeResult(
         output_path=output,
-        files_processed=len(used_names),
+        files_processed=files_processed,
         sheets_written=len(used_names),
         rows_written=int(rows),
     )
@@ -308,6 +402,31 @@ def _pick_sheet(wb, sheet_index: int, path: str, reporter: Reporter):
     return wb[picked]
 
 
+def _iter_target_sheets(wb, options: MergeOptions, path: str, reporter: Reporter):
+    names = wb.sheetnames
+    if not names:
+        raise ExcelFileError(f"{os.path.basename(path)}：工作簿中没有任何工作表")
+    if options.merge_all_sheets:
+        return [(name, wb[name]) for name in names]
+    ws = _pick_sheet(wb, options.sheet_index, path, reporter)
+    return [(ws.title, ws)]
+
+
+def _raw_header_values(ws, header_row: int, overrides: Optional[Dict[Tuple[int, int], Any]]) -> List[Any]:
+    max_col = ws.max_column or 0
+    if overrides:
+        for (r, c) in overrides:
+            if r == header_row and c > max_col:
+                max_col = c
+    raw = []
+    for c in range(1, max_col + 1):
+        if overrides and (header_row, c) in overrides:
+            raw.append(overrides[(header_row, c)])
+        else:
+            raw.append(ws.cell(row=header_row, column=c).value)
+    return raw
+
+
 def _build_col_map(
     ws,
     header_row: int,
@@ -315,9 +434,10 @@ def _build_col_map(
     target_count: int,
     path: str,
     reporter: Reporter,
+    overrides: Optional[Dict[Tuple[int, int], Any]] = None,
 ) -> Dict[int, int]:
     """按表头名把源列映射到首表列；完全对不上时退回按位置对齐。"""
-    raw = [ws.cell(row=header_row, column=c).value for c in range(1, (ws.max_column or 0) + 1)]
+    raw = _raw_header_values(ws, header_row, overrides)
     names = normalize_header(raw)
 
     col_map: Dict[int, int] = {}
@@ -383,6 +503,7 @@ def _merge_single_fidelity(
     dst_wb = None
     total_rows = 0
     files_processed = 0
+    sanitized_counter = [0]
     total = len(files)
 
     try:
@@ -393,7 +514,11 @@ def _merge_single_fidelity(
             wb = None
             try:
                 wb = load_workbook(path)
-                ws = _pick_sheet(wb, options.sheet_index, path, reporter)
+                targets = _iter_target_sheets(wb, options, path, reporter)
+            except ExcelFormulaError:
+                if wb is not None:
+                    wb.close()
+                raise
             except ExcelFileError as exc:
                 if wb is not None:
                     wb.close()
@@ -402,60 +527,92 @@ def _merge_single_fidelity(
                 reporter.step(index, total)
                 continue
 
+            file_had_data = False
             try:
-                last_row = last_non_empty_row(ws, header_row + 1)
-                if last_row < header_row + 1:
-                    reporter.warn(f"{os.path.basename(path)}：完全空白或没有数据行，已跳过")
-                    reporter.step(index, total)
-                    continue
-
-                if dst_wb is None:
-                    first_ws = ws
-                    dst_wb = Workbook()
-                    dst_ws = dst_wb.active
-                    dst_ws.title = format_sheet_name(options.output_sheet_name)
-
-                    # 目标列结构以首个有效表表头为准。
-                    raw_header = [
-                        first_ws.cell(row=header_row, column=c).value
-                        for c in range(1, (first_ws.max_column or 0) + 1)
-                    ]
-                    target_headers = normalize_header(raw_header)
-                    target_index = {name: idx + 1 for idx, name in enumerate(target_headers)}
-                    target_count = len(target_headers)
-                    if options.add_source_column and options.source_column_name in target_index:
-                        raise PrismSheetError(
-                            f"来源列名称「{options.source_column_name}」与 "
-                            f"{os.path.basename(path)} 的现有列重名，请换一个名称；"
-                            "为避免生成重复表头，已停止合并"
-                        )
-
-                    copy_rows(first_ws, dst_ws, 1, header_row, 1)
-                    copy_column_widths(first_ws, dst_ws)
-                    copy_merged_ranges(first_ws, dst_ws, 1, header_row, 1)
-                    copy_sheet_view(first_ws, dst_ws)
-
-                    source_col = target_count + 1 if options.add_source_column else None
-                    if source_col:
-                        _write_source_header(
-                            dst_ws, header_row, source_col, options.source_column_name, first_ws
-                        )
-                        dst_ws.column_dimensions[get_column_letter(source_col)].width = 28
-                    dest_row = header_row + 1
-
-                col_map = _build_col_map(ws, header_row, target_index, target_count, path, reporter)
-                copied = copy_rows(ws, dst_ws, header_row + 1, last_row, dest_row, col_map)
-                copy_merged_ranges(ws, dst_ws, header_row + 1, last_row, dest_row, col_map)
-
-                if source_col:
-                    _write_source_values(
-                        dst_ws, dest_row, copied, source_col, Path(path).stem, ws, header_row + 1, col_map
+                for sheet_title, ws in targets:
+                    audit = inspect_and_resolve_sheet(
+                        path,
+                        sheet_title,
+                        policy=options.formula_policy,
+                        reporter=reporter,
                     )
+                    overrides = audit.overrides
+                    last_row = last_non_empty_row(ws, header_row + 1, overrides=overrides)
+                    if last_row < header_row + 1:
+                        sheet_tag = f"[{sheet_title}]" if options.merge_all_sheets else ""
+                        reporter.warn(f"{os.path.basename(path)}{sheet_tag}：完全空白或没有数据行，已跳过")
+                        continue
 
-                dest_row += copied
-                total_rows += copied
-                files_processed += 1
-                reporter.info(f"    → 追加 {copied} 行")
+                    if dst_wb is None:
+                        first_ws = ws
+                        dst_wb = Workbook()
+                        dst_ws = dst_wb.active
+                        dst_ws.title = format_sheet_name(options.output_sheet_name)
+
+                        # 目标列结构以首个有效表表头为准。
+                        raw_header = _raw_header_values(first_ws, header_row, overrides)
+                        target_headers = normalize_header(raw_header)
+                        target_index = {name: idx + 1 for idx, name in enumerate(target_headers)}
+                        target_count = len(target_headers)
+                        if options.add_source_column and options.source_column_name in target_index:
+                            raise PrismSheetError(
+                                f"来源列名称「{options.source_column_name}」与 "
+                                f"{os.path.basename(path)} 的现有列重名，请换一个名称；"
+                                "为避免生成重复表头，已停止合并"
+                            )
+
+                        copy_rows(
+                            first_ws,
+                            dst_ws,
+                            1,
+                            header_row,
+                            1,
+                            overrides=overrides,
+                            sanitized_counter=sanitized_counter,
+                        )
+                        copy_column_widths(first_ws, dst_ws)
+                        copy_merged_ranges(first_ws, dst_ws, 1, header_row, 1)
+                        copy_sheet_view(first_ws, dst_ws)
+
+                        source_col = target_count + 1 if options.add_source_column else None
+                        if source_col:
+                            _write_source_header(
+                                dst_ws, header_row, source_col, options.source_column_name, first_ws
+                            )
+                            dst_ws.column_dimensions[get_column_letter(source_col)].width = 28
+                        dest_row = header_row + 1
+
+                    col_map = _build_col_map(
+                        ws, header_row, target_index, target_count, path, reporter, overrides=overrides
+                    )
+                    copied = copy_rows(
+                        ws,
+                        dst_ws,
+                        header_row + 1,
+                        last_row,
+                        dest_row,
+                        col_map,
+                        overrides=overrides,
+                        sanitized_counter=sanitized_counter,
+                    )
+                    copy_merged_ranges(ws, dst_ws, header_row + 1, last_row, dest_row, col_map)
+
+                    if source_col:
+                        src_label = (
+                            f"{Path(path).stem} - {sheet_title}"
+                            if options.merge_all_sheets and len(targets) > 1
+                            else Path(path).stem
+                        )
+                        _write_source_values(
+                            dst_ws, dest_row, copied, source_col, src_label, ws, header_row + 1, col_map
+                        )
+
+                    dest_row += copied
+                    total_rows += copied
+                    file_had_data = True
+                    reporter.info(f"    → 追加 {copied} 行")
+                if file_had_data:
+                    files_processed += 1
                 reporter.step(index, total)
             finally:
                 wb.close()
@@ -464,6 +621,8 @@ def _merge_single_fidelity(
             if read_errors:
                 raise read_errors[0]
             raise ExcelFileError("没有可合并的有效数据行")
+        if sanitized_counter[0]:
+            reporter.warn(f"已自动清理 {sanitized_counter[0]} 处表格非法控制字符、超长文本或无限大数值")
         save_workbook(dst_wb, output)
     finally:
         if dst_wb is not None:
@@ -490,7 +649,9 @@ def _merge_multi_fidelity(
 
         used_names: List[str] = []
         read_errors: List[ExcelFileError] = []
+        files_processed = 0
         total_rows = 0
+        sanitized_counter = [0]
         total = len(files)
 
         for index, path in enumerate(files, start=1):
@@ -500,7 +661,11 @@ def _merge_multi_fidelity(
             src_wb = None
             try:
                 src_wb = load_workbook(path)
-                src_ws = _pick_sheet(src_wb, options.sheet_index, path, reporter)
+                targets = _iter_target_sheets(src_wb, options, path, reporter)
+            except ExcelFormulaError:
+                if src_wb is not None:
+                    src_wb.close()
+                raise
             except ExcelFileError as exc:
                 if src_wb is not None:
                     src_wb.close()
@@ -509,28 +674,54 @@ def _merge_multi_fidelity(
                 reporter.step(index, total)
                 continue
 
+            file_had_sheet = False
             try:
-                last_row = last_non_empty_row(src_ws, 1)
-                if last_row <= options.header_row:
-                    keep_header_only = len(files) == 1 and last_row == options.header_row
-                    if not keep_header_only:
-                        reporter.warn(f"{os.path.basename(path)}：完全空白或没有数据行，已跳过")
-                        reporter.step(index, total)
-                        continue
+                for sheet_title, src_ws in targets:
+                    audit = inspect_and_resolve_sheet(
+                        path,
+                        sheet_title,
+                        policy=options.formula_policy,
+                        reporter=reporter,
+                    )
+                    overrides = audit.overrides
+                    last_row = last_non_empty_row(src_ws, 1, overrides=overrides)
+                    if last_row <= options.header_row:
+                        keep_header_only = (
+                            len(files) == 1 and len(targets) == 1 and last_row == options.header_row
+                        )
+                        if not keep_header_only:
+                            reporter.warn(f"{os.path.basename(path)}：完全空白或没有数据行，已跳过")
+                            continue
 
-                sheet_name = format_sheet_name(Path(path).stem, used_names)
-                used_names.append(sheet_name)
-                dst_ws = dst_wb.create_sheet(title=sheet_name)
+                    raw_sheet_label = (
+                        f"{Path(path).stem} - {sheet_title}"
+                        if options.merge_all_sheets and len(targets) > 1
+                        else Path(path).stem
+                    )
+                    sheet_name = format_sheet_name(raw_sheet_label, used_names)
+                    used_names.append(sheet_name)
+                    dst_ws = dst_wb.create_sheet(title=sheet_name)
 
-                copy_rows(src_ws, dst_ws, 1, last_row, 1)
-                copy_merged_ranges(src_ws, dst_ws, 1, last_row, 1)
-                copy_column_widths(src_ws, dst_ws)
-                copy_sheet_view(src_ws, dst_ws)
+                    copy_rows(
+                        src_ws,
+                        dst_ws,
+                        1,
+                        last_row,
+                        1,
+                        overrides=overrides,
+                        sanitized_counter=sanitized_counter,
+                    )
+                    copy_merged_ranges(src_ws, dst_ws, 1, last_row, 1)
+                    copy_column_widths(src_ws, dst_ws)
+                    copy_sheet_view(src_ws, dst_ws)
 
-                # 整表复制时标题区也原样保留，统计"数据行"时按用户设置的表头行号扣除
-                rows = last_row - options.header_row
-                total_rows += rows
-                reporter.info(f"    → Sheet「{sheet_name}」{rows} 行")
+                    # 整表复制时标题区也原样保留，统计"数据行"时按用户设置的表头行号扣除
+                    rows = last_row - options.header_row
+                    total_rows += rows
+                    file_had_sheet = True
+                    reporter.info(f"    → Sheet「{sheet_name}」{rows} 行")
+                if file_had_sheet:
+                    files_processed += 1
                 reporter.step(index, total)
             finally:
                 src_wb.close()
@@ -540,13 +731,15 @@ def _merge_multi_fidelity(
                 raise read_errors[0]
             raise ExcelFileError("没有可合并的有效数据行")
 
+        if sanitized_counter[0]:
+            reporter.warn(f"已自动清理 {sanitized_counter[0]} 处表格非法控制字符、超长文本或无限大数值")
         save_workbook(dst_wb, output)
     finally:
         dst_wb.close()
 
     return MergeResult(
         output_path=output,
-        files_processed=len(used_names),
+        files_processed=files_processed,
         sheets_written=len(used_names),
         rows_written=total_rows,
     )

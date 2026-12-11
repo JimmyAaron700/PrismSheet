@@ -62,8 +62,11 @@ class RenameRules:
     seq_digits: int = 3
     seq_position: str = "prefix"   # "prefix" | "suffix"
     seq_separator: str = "_"
+    case_mode: str = "keep"        # "keep" | "lower" | "upper"
 
     def validate(self) -> None:
+        if self.case_mode not in ("keep", "lower", "upper"):
+            raise PrismSheetError(f"未知的大小写转换模式：{self.case_mode}")
         if self.use_regex and self.find_text:
             # 先编译，再做一次"试替换"：像 \1（并不存在第 1 组）、\g<名字>（无此组名）
             # 这类**替换串**错误只有在真正替换时才会暴露，必须在这里一并拦截
@@ -135,6 +138,11 @@ def apply_rules(stem: str, rules: RenameRules, index: int) -> str:
                 ) from exc
         else:
             name = name.replace(rules.find_text, rules.replace_text)
+
+    if rules.case_mode == "lower":
+        name = name.lower()
+    elif rules.case_mode == "upper":
+        name = name.upper()
 
     name = f"{rules.prefix}{name}{rules.suffix}"
 
@@ -253,6 +261,9 @@ def build_plan(
         elif len(new_name) > 255:
             item.status = STATUS_ERROR
             item.message = "新文件名超过 255 字符"
+        elif os.name == "nt" and len(os.path.abspath(item.target_path)) > 259:
+            item.status = STATUS_ERROR
+            item.message = "目标完整路径超过 Windows 259 字符上限"
         elif new_name == old_name:
             item.status = STATUS_UNCHANGED
             item.message = "新旧文件名一致，无需处理"
@@ -271,6 +282,28 @@ def build_plan(
     if conflict:
         reporter.warn("存在重名冲突项，已阻止执行，请调整规则或移除冲突文件")
     return items
+
+
+def build_undo_plan(executed_items: List[RenamePlanItem]) -> List[RenamePlanItem]:
+    """根据上次成功执行的重命名项构造安全撤销计划（同样经过冲突校验）。"""
+    undo_items: List[RenamePlanItem] = []
+    for item in executed_items:
+        if item.status != STATUS_OK:
+            continue
+        current_path = item.target_path
+        if not os.path.isfile(current_path):
+            raise PrismSheetError(f"无法撤销，文件已不存在或被移动：{current_path}")
+        undo_items.append(
+            RenamePlanItem(
+                path=current_path,
+                old_name=item.new_name,
+                new_name=item.old_name,
+                status=STATUS_OK,
+                message="撤销上次重命名",
+            )
+        )
+    _detect_conflicts(undo_items)
+    return undo_items
 
 
 # --------------------------------------------------------------------------
