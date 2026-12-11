@@ -21,7 +21,7 @@ import uuid
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import openpyxl
 import pandas as pd
@@ -481,8 +481,9 @@ def normalize_key(value, empty_label: str = EMPTY_KEY_LABEL) -> str:
     """
     if value is None:
         return empty_label
-    if isinstance(value, float) and math.isnan(value):
-        return empty_label
+    if isinstance(value, float):
+        if math.isnan(value) or math.isinf(value):
+            return empty_label
     if isinstance(value, str):
         text = value.strip()
         return text if text else empty_label
@@ -513,19 +514,28 @@ def downcast_integral_floats(df: pd.DataFrame) -> pd.DataFrame:
     例如 ``[1001, 1002, NaN]`` 会被读成 ``[1001.0, 1002.0, NaN]``，
     写回 Excel 会变成 ``1001.0``。这里统一降级为 ``Int64``，空值仍写空白。
     """
+    _INT64_MIN = -(2**63)
+    _INT64_MAX = 2**63 - 1
     for col in df.columns:
         series = df[col]
         valid = series.dropna()
         if len(valid) == 0:
             continue
-        # dtype=object 会保留文本编号的原始字符串；只有整列确定都是数值时才允许
-        # 还原可空整数，绝不能把 "001234" 这类文本再次推断成数字。
-        numeric_objects = series.dtype == "object" and all(
-            isinstance(value, (int, float)) and not isinstance(value, bool) for value in valid
+        # dtype=object 会保留文本编号的原始字符串；只有整列确定都是有限整数且未溢出
+        # Int64 范围时才允许还原可空整数，绝不能把 "001234" 再次推断成数字。
+        all_numeric = all(
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(float(value))
+            for value in valid
         )
-        if series.dtype == "float64" or numeric_objects:
+        if series.dtype == "float64" or (series.dtype == "object" and all_numeric):
+            if not all_numeric:
+                continue
             try:
-                if (valid % 1 == 0).all():
+                if (valid % 1 == 0).all() and all(
+                    _INT64_MIN <= float(value) <= _INT64_MAX for value in valid
+                ):
                     df[col] = series.astype("Int64")
             except (TypeError, ValueError, OverflowError):
                 continue
@@ -549,13 +559,27 @@ def _resolve_sheet(names: Sequence[str], sheet_name) -> str:
     raise ExcelFileError(f"工作表不存在：{sheet_name}（可选：{'、'.join(names)}）")
 
 
+def _check_not_encrypted(path) -> None:
+    from .excel_guard import is_encrypted_ole
+
+    if is_encrypted_ole(path):
+        raise ExcelFileError(
+            f"{os.path.basename(str(path))} 已加密或受密码保护，请先在 Excel/WPS 中解除密码后再处理"
+        )
+
+
 def _open_xls(path):
-    """用 xlrd 打开旧版 ``.xls``；格式不符时给出中文原因。"""
+    """用 xlrd 打开旧版 ``.xls``；格式不符或加密时给出中文原因。"""
     import xlrd
 
+    _check_not_encrypted(path)
     try:
         return xlrd.open_workbook(str(path), on_demand=True)
     except Exception as exc:  # xlrd 抛出的异常类型不固定，统一翻译
+        if "encrypted" in str(exc).lower():
+            raise ExcelFileError(
+                f"{os.path.basename(str(path))} 已加密或受密码保护，请先在 Excel/WPS 中解除密码后再处理"
+            ) from exc
         raise ExcelFileError(
             f"{os.path.basename(str(path))} 不是有效的 .xls 文件，"
             f"请用 Excel/WPS 重新另存后再试（{type(exc).__name__}: {exc}）"
@@ -606,6 +630,7 @@ def _read_xlsx_sheet_names_and_header(
 def read_sheet_names(path) -> List[str]:
     """读取工作簿中所有 Sheet 名（只读元数据，速度快）。"""
     with io_guard(path):
+        _check_not_encrypted(path)
         if is_xls_file(path):
             book = _open_xls(path)
             try:
@@ -616,24 +641,38 @@ def read_sheet_names(path) -> List[str]:
             return list(wb.sheetnames)
 
 
-def read_header_row(path, sheet_name=None, header_row: int = 1) -> List:
+def read_header_row(
+    path,
+    sheet_name=None,
+    header_row: int = 1,
+    overrides: Optional[Dict[Tuple[int, int], Any]] = None,
+) -> List:
     """只读取指定 Sheet 的表头行原始值（openpyxl 只读模式 + values_only）。"""
     if header_row < 1:
         raise PrismSheetError("表头行号必须大于等于 1")
 
     with io_guard(path):
+        _check_not_encrypted(path)
         if is_xls_file(path):
             book = _open_xls(path)
             try:
                 name = _resolve_sheet(book.sheet_names(), sheet_name)
                 sheet = book.sheet_by_name(name)
                 if header_row - 1 >= sheet.nrows:
-                    return []
-                return list(sheet.row_values(header_row - 1))
+                    header = []
+                else:
+                    header = list(sheet.row_values(header_row - 1))
             finally:
                 book.release_resources()
+        else:
+            _, _, header = _read_xlsx_sheet_names_and_header(path, sheet_name, header_row)
 
-        _, _, header = _read_xlsx_sheet_names_and_header(path, sheet_name, header_row)
+        if overrides:
+            for (r, c), val in overrides.items():
+                if r == header_row and c >= 1:
+                    while len(header) < c:
+                        header.append(None)
+                    header[c - 1] = val
         return header
 
 
@@ -642,18 +681,21 @@ def read_dataframe(
     sheet_name=None,
     header_row: int = 1,
     nrows: Optional[int] = None,
+    overrides: Optional[Dict[Tuple[int, int], Any]] = None,
 ) -> pd.DataFrame:
     """极速引擎读取：pandas + 规范化列名 + 整数列降级。
 
     * 按文件真实格式自动选择 ``xlrd`` 或 ``openpyxl`` 引擎；
-    * ``dtype=object`` 禁止自动数值推断，保留文本编号的前导零与长数字；
+    * ``dtype=object`` + ``keep_default_na=False`` 保留文本编号与 ``"NA"``/``"NULL"`` 等合法字符；
     * 列名统一走 :func:`normalize_header`，与保真引擎口径一致；
-    * ``header_row`` 之前的行（大标题、说明行）被丢弃。
+    * ``header_row`` 之前的行（大标题、说明行）被丢弃；
+    * 可选 ``overrides`` 回填本地公式求值结果。
     """
     if header_row < 1:
         raise PrismSheetError("表头行号必须大于等于 1")
 
     with io_guard(path):
+        _check_not_encrypted(path)
         if is_xls_file(path):
             book = _open_xls(path)
             try:
@@ -671,13 +713,22 @@ def read_dataframe(
             )
             engine = "openpyxl"
 
-        # object 禁用 pandas 的自动数值推断：文本形式的 001234、18 位编号必须
-        # 原样保留；真正的整数列仍由 downcast_integral_floats() 统一处理。
+        if overrides:
+            for (r, c), val in overrides.items():
+                if r == header_row and c >= 1:
+                    while len(raw_header) < c:
+                        raw_header.append(None)
+                    raw_header[c - 1] = val
+
+        # object 禁用 pandas 的自动数值推断，keep_default_na=False 避免 "NA"/"NULL" 被误当空值；
+        # 真正空白单元格仍为 NaN，整数列由 downcast_integral_floats() 统一处理。
         kwargs = {
             "sheet_name": actual_name,
             "header": header_row - 1,
             "engine": engine,
             "dtype": object,
+            "keep_default_na": False,
+            "na_values": [""],
         }
         if nrows is not None:
             kwargs["nrows"] = nrows
@@ -693,6 +744,30 @@ def read_dataframe(
                     ) from exc
                 raise
 
+        if overrides:
+            data_overrides = {
+                (r - header_row - 1, c - 1): val
+                for (r, c), val in overrides.items()
+                if r > header_row and c >= 1 and (nrows is None or (r - header_row - 1) < nrows)
+            }
+            if data_overrides:
+                need_rows = max(r for r, _c in data_overrides) + 1
+                need_cols = max(c for _r, c in data_overrides) + 1
+                if need_cols > len(df.columns):
+                    for col_idx in range(len(df.columns), need_cols):
+                        while len(raw_header) <= col_idx:
+                            raw_header.append(None)
+                        df[f"Unnamed: {col_idx}"] = None
+                if need_rows > len(df):
+                    missing = need_rows - len(df)
+                    pad = pd.DataFrame(
+                        [[None] * len(df.columns)] * missing,
+                        columns=df.columns,
+                    )
+                    df = pd.concat([df, pad], ignore_index=True)
+                for (r_idx, c_idx), val in data_overrides.items():
+                    df.iat[r_idx, c_idx] = val
+
         normalized = normalize_header(raw_header)
         df.columns = [
             normalized[i] if i < len(normalized) else str(col)
@@ -701,12 +776,72 @@ def read_dataframe(
         return downcast_integral_floats(df)
 
 
+def _protect_formula_like_strings(ws) -> None:
+    """将工作表中以 ``=`` 开头的字符串强制标记为文本，防止被当作公式执行。"""
+    if ws is None:
+        return
+    cells = getattr(ws, "_cells", None)
+    if isinstance(cells, dict):
+        for cell in cells.values():
+            if isinstance(cell.value, str) and cell.value.startswith("="):
+                cell.data_type = "s"
+        return
+    for row in ws.iter_rows():
+        for cell in row:
+            if isinstance(cell.value, str) and cell.value.startswith("="):
+                cell.data_type = "s"
+
+
+def write_dataframe_to_excel(
+    df: pd.DataFrame,
+    target_or_writer,
+    sheet_name: str,
+    reporter: Optional[Reporter] = None,
+) -> None:
+    """极速模式写出：清洗非法控制字符/超长文本，并保护 ``=`` 开头的纯文本。"""
+    from .excel_guard import sanitize_cell_value
+
+    cleaned = df.copy()
+    sanitized_count = 0
+    for col in cleaned.columns:
+        series = cleaned[col]
+        if series.dtype == "object":
+            new_vals = []
+            changed = False
+            for val in series:
+                cval, reason = sanitize_cell_value(val)
+                if reason is not None:
+                    sanitized_count += 1
+                    changed = True
+                new_vals.append(cval)
+            if changed:
+                cleaned[col] = new_vals
+
+    if sanitized_count and reporter is not None:
+        reporter.warn(f"已自动清理 {sanitized_count} 处表格非法控制字符、超长文本或无限大数值")
+
+    if isinstance(target_or_writer, pd.ExcelWriter):
+        cleaned.to_excel(target_or_writer, sheet_name=sheet_name, index=False)
+        _protect_formula_like_strings(target_or_writer.sheets.get(sheet_name))
+        return
+
+    with pd.ExcelWriter(target_or_writer, engine="openpyxl") as writer:
+        try:
+            cleaned.to_excel(writer, sheet_name=sheet_name, index=False)
+            _protect_formula_like_strings(writer.sheets.get(sheet_name))
+        except BaseException:
+            if not writer.book.sheetnames:
+                writer.book.create_sheet("Sheet")
+            raise
+
+
 def load_workbook(path, data_only: bool = True):
     """保真引擎读取：返回 openpyxl Workbook（保留全部样式对象）。
 
     ``data_only=True`` 表示读取公式的缓存计算结果而非公式本身，
     这样合并/拆分后的文件不会残留跨文件失效的公式引用。
     """
+    _check_not_encrypted(path)
     if is_xls_file(path):
         raise ExcelFileError(
             f"{os.path.basename(str(path))}：.xls 暂不支持原样式保留，请先另存为 .xlsx"

@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 import copy
-from typing import Dict, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from openpyxl.cell.cell import MergedCell
 from openpyxl.utils import column_index_from_string, get_column_letter
@@ -38,11 +38,27 @@ def copy_cell_style(src, dst) -> None:
     dst.number_format = copy.copy(src.number_format)
 
 
-def copy_cell(src, dst) -> bool:
-    """拷贝值 + 样式。源或目标是合并区域的非左上角单元格时跳过。"""
+def copy_cell(
+    src,
+    dst,
+    value_override: Any = None,
+    has_override: bool = False,
+    sanitized_counter: Optional[List[int]] = None,
+) -> bool:
+    """拷贝值 + 样式，并清洗非法控制字符与超长文本、防止文本被误判为公式。"""
     if isinstance(src, MergedCell) or isinstance(dst, MergedCell):
         return False
-    dst.value = src.value
+
+    from .excel_guard import sanitize_cell_value
+
+    raw = value_override if has_override else src.value
+    cleaned, reason = sanitize_cell_value(raw)
+    if reason is not None and sanitized_counter is not None:
+        sanitized_counter[0] += 1
+
+    dst.value = cleaned
+    if isinstance(cleaned, str) and cleaned.startswith("="):
+        dst.data_type = "s"
     copy_cell_style(src, dst)
     return True
 
@@ -67,6 +83,8 @@ def copy_row(
     src_row: int,
     dst_row: int,
     col_map: Optional[Dict[int, int]] = None,
+    overrides: Optional[Dict[Tuple[int, int], Any]] = None,
+    sanitized_counter: Optional[List[int]] = None,
 ) -> int:
     """拷贝单行，返回实际写入的单元格数。
 
@@ -82,7 +100,10 @@ def copy_row(
         except (ValueError, IndexError):
             continue
         dst_cell = dst_ws.cell(row=dst_row, column=dst_col)
-        if copy_cell(src_cell, dst_cell):
+        key = (src_row, src_col)
+        has_ovr = bool(overrides and key in overrides)
+        ovr_val = overrides[key] if has_ovr else None
+        if copy_cell(src_cell, dst_cell, ovr_val, has_ovr, sanitized_counter):
             written += 1
 
     copy_row_height(src_ws, dst_ws, src_row, dst_row)
@@ -96,6 +117,8 @@ def copy_rows(
     src_end: int,
     dst_start: int,
     col_map: Optional[Dict[int, int]] = None,
+    overrides: Optional[Dict[Tuple[int, int], Any]] = None,
+    sanitized_counter: Optional[List[int]] = None,
 ) -> int:
     """拷贝连续行区间 ``[src_start, src_end]`` 到 ``dst_start`` 起的位置。
 
@@ -105,7 +128,15 @@ def copy_rows(
         return 0
     rows = 0
     for offset, src_row in enumerate(range(src_start, src_end + 1)):
-        copy_row(src_ws, dst_ws, src_row, dst_start + offset, col_map)
+        copy_row(
+            src_ws,
+            dst_ws,
+            src_row,
+            dst_start + offset,
+            col_map,
+            overrides=overrides,
+            sanitized_counter=sanitized_counter,
+        )
         rows += 1
     return rows
 
@@ -116,12 +147,22 @@ def copy_rows_by_index(
     src_rows: Sequence[int],
     dst_start: int,
     col_map: Optional[Dict[int, int]] = None,
+    overrides: Optional[Dict[Tuple[int, int], Any]] = None,
+    sanitized_counter: Optional[List[int]] = None,
 ) -> Dict[int, int]:
     """拷贝**不连续**的源行列表（拆分场景），返回 ``{源行号: 目标行号}``。"""
     row_map: Dict[int, int] = {}
     for offset, src_row in enumerate(src_rows):
         dst_row = dst_start + offset
-        copy_row(src_ws, dst_ws, src_row, dst_row, col_map)
+        copy_row(
+            src_ws,
+            dst_ws,
+            src_row,
+            dst_row,
+            col_map,
+            overrides=overrides,
+            sanitized_counter=sanitized_counter,
+        )
         row_map[src_row] = dst_row
     return row_map
 
@@ -261,7 +302,13 @@ def copy_sheet_view(src_ws, dst_ws) -> None:
         pass
 
 
-def fill_broken_merges(src_ws, dst_ws, row_map: Dict[int, int], header_row: int) -> int:
+def fill_broken_merges(
+    src_ws,
+    dst_ws,
+    row_map: Dict[int, int],
+    header_row: int,
+    overrides: Optional[Dict[Tuple[int, int], Any]] = None,
+) -> int:
     """拆分后，把"被分组切断"的纵向合并区域用左上角的值补齐。
 
     一个纵向合并区域（例如「客户」列把两行合成一个格子）如果跨越了不同分组，
@@ -272,6 +319,8 @@ def fill_broken_merges(src_ws, dst_ws, row_map: Dict[int, int], header_row: int)
     """
     if not row_map:
         return 0
+    from .excel_guard import sanitize_cell_value
+
     filled = 0
     for rng in list(src_ws.merged_cells.ranges):
         if rng.min_row >= rng.max_row:
@@ -285,9 +334,14 @@ def fill_broken_merges(src_ws, dst_ws, row_map: Dict[int, int], header_row: int)
             continue
 
         source = src_ws.cell(row=rng.min_row, column=rng.min_col)
-        if isinstance(source, MergedCell) or source.value in (None, ""):
+        if isinstance(source, MergedCell):
             continue
-        value = source.value
+        raw = overrides[(rng.min_row, rng.min_col)] if overrides and (rng.min_row, rng.min_col) in overrides else source.value
+        if raw in (None, ""):
+            continue
+        value, _ = sanitize_cell_value(raw)
+        if value in (None, ""):
+            continue
         for src_row in span:
             dst_row = row_map.get(src_row)
             if dst_row is None or src_row == rng.min_row:
@@ -296,6 +350,8 @@ def fill_broken_merges(src_ws, dst_ws, row_map: Dict[int, int], header_row: int)
             if isinstance(cell, MergedCell) or cell.value not in (None, ""):
                 continue
             cell.value = value
+            if isinstance(value, str) and value.startswith("="):
+                cell.data_type = "s"
             filled += 1
     return filled
 
@@ -303,7 +359,11 @@ def fill_broken_merges(src_ws, dst_ws, row_map: Dict[int, int], header_row: int)
 # --------------------------------------------------------------------------
 # 数据区边界探测
 # --------------------------------------------------------------------------
-def last_non_empty_row(ws, start_row: int = 1) -> int:
+def last_non_empty_row(
+    ws,
+    start_row: int = 1,
+    overrides: Optional[Dict[Tuple[int, int], Any]] = None,
+) -> int:
     """返回 ``start_row`` 起最后一行"有内容"的行号（没有则返回 ``start_row - 1``）。
 
     openpyxl 的 ``max_row`` 常被历史格式撑大（曾经设置过样式的空行也算），
@@ -313,12 +373,17 @@ def last_non_empty_row(ws, start_row: int = 1) -> int:
     而不是从 ``max_row`` 逐格向下取值——后者会为不存在的单元格创建对象，
     遇到被撑大到几十万行的表会又慢又占内存。
     """
+    last = start_row - 1
+    if overrides:
+        for (row, _col), val in overrides.items():
+            if row >= start_row and row > last and val is not None and str(val).strip() != "":
+                last = row
+
     cells = getattr(ws, "_cells", None)
     if isinstance(cells, dict):
-        last = start_row - 1
         for key, cell in cells.items():
             if not isinstance(key, tuple) or len(key) != 2:
-                return _last_non_empty_row_slow(ws, start_row)  # 键格式不符预期，走公开 API
+                return max(last, _last_non_empty_row_slow(ws, start_row))  # 键格式不符预期，走公开 API
             row = key[0]
             if row < start_row or row <= last:
                 continue
@@ -329,7 +394,7 @@ def last_non_empty_row(ws, start_row: int = 1) -> int:
                 last = row
         return last
 
-    return _last_non_empty_row_slow(ws, start_row)
+    return max(last, _last_non_empty_row_slow(ws, start_row))
 
 
 def _last_non_empty_row_slow(ws, start_row: int) -> int:
