@@ -24,8 +24,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from PySide6.QtCore import QMimeData, QPoint, QPointF, QRect, QSettings, Qt, QUrl  # noqa: E402
-from PySide6.QtGui import QDragEnterEvent, QDragLeaveEvent, QDropEvent, QFontDatabase, QImage, QPainter  # noqa: E402
+from PySide6.QtCore import QEvent, QMimeData, QPoint, QPointF, QRect, QSettings, Qt, QUrl  # noqa: E402
+from PySide6.QtGui import QDragEnterEvent, QDragLeaveEvent, QDropEvent, QFontDatabase, QImage, QMouseEvent, QPainter  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication,
     QHeaderView,
@@ -41,6 +41,7 @@ import workers.split_worker as split_worker  # noqa: E402
 from core.common import LOCKED_HINT, NO_WRITE_HINT, ExcelFileError  # noqa: E402
 from scripts.make_sample_data import make_ledger, make_sales  # noqa: E402
 from ui.main_window import MainWindow  # noqa: E402
+from ui.motion import MaterialButton, MaterialSegmentedBar, WorkspaceTabs  # noqa: E402
 from ui.settings import user_settings  # noqa: E402
 from ui.theme import MaterialStyle, apply_theme, make_app_icon, resource_path  # noqa: E402
 from ui.widgets import BentoCard, LogPanel  # noqa: E402
@@ -130,6 +131,8 @@ def remove_tree(path: str, attempts: int = 6, delay: float = 0.25) -> bool:
 # --------------------------------------------------------------------------
 def test_window_and_theme(app, window) -> None:
     print("\n=== 主窗口与主题 ===")
+    check(isinstance(window.tabs, WorkspaceTabs), "使用 M3 分段胶囊工作区切换器 WorkspaceTabs")
+    check(isinstance(window.tabs.tabBar(), MaterialSegmentedBar), "顶部导航为 MaterialSegmentedBar")
     check(window.tabs.count() == 3, "三个页签")
     check(window.merge_tab is window.tabs.widget(0), "页签顺序：合并 → 拆分 → 重命名")
     for index, name in enumerate(("合并", "拆分", "重命名")):
@@ -163,22 +166,23 @@ def test_window_and_theme(app, window) -> None:
     check("Consolas" in qss and "QPlainTextEdit#LogView" in qss, "浅色主题为日志区指定了等宽字体")
     check("QPushButton:hover" in qss and "QPushButton#PrimaryButton" in qss, "浅色主题定义了按钮悬停态与主按钮")
     check("border" in qss and "QListWidget" in qss, "浅色主题统一了列表框边框")
-    check("QFrame#BentoCard" in qss and "border-radius: 16px" in qss,
-          "浅色主题使用统一 Bento 卡片表面与 16px 圆角")
-    check("QPushButton#TonalButton" in qss and "QLabel#PreviewSummary" in qss,
-          "按钮层级与预览状态均由语义样式统一控制")
+    check("QFrame#BentoCard" in qss and "border-radius: 20px" in qss,
+          "浅色主题使用统一 M3 Bento 卡片表面与 20px 圆角")
+    check("QPushButton#TonalButton" in qss and "QPushButton#ChipButton" in qss and "QLabel#PreviewSummary" in qss,
+          "按钮层级、快捷筹码与预览状态均由语义样式统一控制")
     check("QCheckBox::indicator" in qss and "QRadioButton::indicator" in qss,
           "复选框与单选框使用统一的 Material 指示器尺寸")
     # 回归保护：用 QSS 样式化这两个子控件会让 Fusion 停止绘制箭头（实测箭头消失）
     check("QSpinBox::up-button" not in qss and "QComboBox::drop-down" not in qss,
           "浅色主题不样式化微调框/下拉框子控件（保证箭头可见）")
     check(window.banner.objectName() == "Banner", "顶部说明条由主题统一着色（无内联样式）")
-    check("PrismSheet v1.0.0" in window.windowTitle(), "窗口标题包含统一版本号")
+    check("PrismSheet v1.1.0" in window.windowTitle(), "窗口标题包含统一版本号")
     check(window.log_panel.cancel_button.text() == "中止任务", "进度条旁提供「中止任务」按钮")
     check(window.rename_tab.table.horizontalHeader().sectionResizeMode(0) == QHeaderView.Interactive,
           "重命名预览列宽支持用户拖拽调整")
-    check(apply_theme(app, "constructivist") == "constructivist", "可切换回构成主义主题")
-    check("0px" in app.styleSheet() or "border-radius: 0px" in app.styleSheet(), "构成主义主题为硬边 0 圆角")
+    check(apply_theme(app, "constructivist") == "constructivist", "可切换到 M3 深色 Bento 主题")
+    check("border-radius: 20px" in app.styleSheet(), "深色主题与浅色主题统一 20px Bento 圆角")
+    check(apply_theme(app, "dark") == "constructivist", "主题别名 dark 自动映射到深色主题")
     check(apply_theme(app, "不存在的主题") == "light", "未知主题名回退为浅色主题")
 
 
@@ -218,8 +222,8 @@ def test_theme_toggle_and_narrow_log_controls(app, window) -> None:
     window.theme_button.click()
     app.processEvents()
     check(window._theme_name == "constructivist" and "QMainWindow, QDialog" in app.styleSheet(),
-          "点击后实际切换到构成主义深色主题")
-    check("#f7f7f8" in window.log_panel.editor.document().toHtml().lower(),
+          "点击后实际切换到 M3 深色主题")
+    check("#f4f6fa" in window.log_panel.editor.document().toHtml().lower(),
           "切换深色主题后已有日志同步改为浅色文字")
     check(user_settings().value("ui/theme") == "constructivist" and window.theme_button.text() == "浅色主题",
           "深色选择被保存且按钮提供返回浅色入口")
@@ -227,23 +231,31 @@ def test_theme_toggle_and_narrow_log_controls(app, window) -> None:
     app.processEvents()
     check(window._theme_name == "light" and user_settings().value("ui/theme") == "light",
           "再次点击恢复浅色并同步保存")
-    check("#1d1d21" in window.log_panel.editor.document().toHtml().lower(),
+    check("#181b24" in window.log_panel.editor.document().toHtml().lower(),
           "返回浅色主题后已有日志恢复深色文字")
 
     panel = LogPanel()
-    panel.resize(560, 160)
+    panel.resize(560, 152)
     panel.show()
     app.processEvents()
-    check(panel._controls_narrow is True and panel.height() == 200,
+    check(panel._controls_narrow is True and panel.height() == 192,
           "窄日志区自动切换为两行控制布局")
     check(panel.cancel_button.isVisible() and panel.clear_button.isVisible()
           and panel.cancel_button.geometry().right() < panel.width()
           and panel.clear_button.geometry().right() < panel.width(),
           "中止任务与清空日志按钮不被右侧裁切")
-    panel.resize(900, 160)
+    panel.resize(900, 152)
     app.processEvents()
-    check(panel._controls_narrow is False and panel.height() == 160,
+    check(panel._controls_narrow is False and panel.height() == 152,
           "日志区恢复宽屏单行紧凑布局")
+    panel.set_collapsed(True)
+    pump(app, lambda: panel.height() <= 52, timeout_ms=1000)
+    check(panel.collapsed and panel.height() <= 52 and not panel.editor.isVisible(),
+          "日志抽屉可折叠为紧凑状态栏")
+    panel.set_collapsed(False)
+    pump(app, lambda: panel.height() >= 150, timeout_ms=1000)
+    check(not panel.collapsed and panel.editor.isVisible(),
+          "日志抽屉可平滑重新展开")
     panel.close()
     del panel
 
@@ -254,7 +266,7 @@ def test_responsive_layout_and_theme_interactions(app, window) -> None:
     for name, tab in tabs:
         check(tab.findChild(QScrollArea) is not None and hasattr(tab, "bento_grid"),
               f"{name}页使用复用 BentoGrid 与纵向滚动容器")
-    check(window.log_panel.height() == 160, "日志区保持紧凑，优先保障操作区高度")
+    check(window.log_panel.height() == 152, "日志区保持紧凑，优先保障操作区高度")
 
     def verify_cards(theme: str, scope: str, name: str, tab) -> None:
         grid = tab.bento_grid
@@ -262,21 +274,26 @@ def test_responsive_layout_and_theme_interactions(app, window) -> None:
         check(len(cards) >= 3, f"{theme} {scope}：{name}页保留全部业务卡片")
         check(all(c.step_label is not None and c.step_label.isVisible() for c in cards),
               f"{theme} {scope}：{name}页显示统一的步骤编号徽章")
+        check(all(
+            abs(c.step_label.geometry().center().y() - c.title_label.geometry().center().y()) <= 2
+            for c in cards if c.step_label is not None
+        ), f"{theme} {scope}：{name}页步骤徽章与卡片标题水平对齐")
         check(all(c.height() >= c.minimumSizeHint().height() for c in cards),
               f"{theme} {scope}：{name}页卡片不被压扁")
-        check(all(c.x() >= 0 and c.geometry().right() < grid.width() for c in cards),
-              f"{theme} {scope}：{name}页卡片无横向裁切")
+        check(all(c.x() >= grid.MARGIN and c.geometry().right() <= grid.width() - grid.MARGIN + 1 for c in cards),
+              f"{theme} {scope}：{name}页卡片保留投影留白且无横向裁切")
         check(all(
             not cards[left].geometry().intersects(cards[right].geometry())
             for left in range(len(cards)) for right in range(left + 1, len(cards))
         ), f"{theme} {scope}：{name}页卡片无重叠遮挡")
         actions_fit = True
         for card in cards:
-            for index in range(card.header_layout.count()):
-                widget = card.header_layout.itemAt(index).widget()
-                if widget is not None and widget.isVisible():
-                    actions_fit = actions_fit and widget.x() >= 0 and widget.geometry().right() < card.width()
-        check(actions_fit, f"{theme} {scope}：{name}页卡片标题与操作按钮均完整可见")
+            for ch in card.children():
+                if hasattr(ch, "isVisible") and ch.isVisible():
+                    g = ch.geometry()
+                    if g.x() < 0 or g.y() < 0 or g.right() >= card.width() or g.bottom() >= card.height():
+                        actions_fit = False
+        check(actions_fit, f"{theme} {scope}：{name}页卡片内全部子控件无越界遮挡")
         if name == "重命名":
             table = tab.table
             used_width = sum(table.columnWidth(column) for column in range(table.columnCount()))
@@ -296,7 +313,7 @@ def test_responsive_layout_and_theme_interactions(app, window) -> None:
             verify_cards(theme, "默认尺寸", name, tab)
         qss = app.styleSheet()
         check("QPushButton:hover" in qss and "QPushButton:pressed" in qss,
-              f"{theme} 主题提供悬停与按下反馈（即时过渡，无装饰动画）")
+              f"{theme} 主题提供悬停与按下反馈")
 
         window.resize(980, 680)
         for name, tab in tabs:
@@ -658,6 +675,115 @@ def test_close_waits_for_scan_thread(app, root) -> None:
     del window
 
 
+def test_motion_and_new_ux_interactions(app, root) -> None:
+    print("\n=== M3 动效 · 便捷输入与增强功能 ===")
+    window = MainWindow()
+    window.show()
+    app.processEvents()
+
+    # 1) 分段胶囊导航指示器滑入动画 + 按钮涟漪 + 卡片悬停抬升
+    bar = window.tabs.tabBar()
+    start_x = bar._ind_x
+    window.tabs.setCurrentIndex(1)
+    check(pump(app, lambda: abs(bar._ind_x - start_x) > 10, timeout_ms=1000),
+          "分段胶囊导航切换时滑动指示器产生位移")
+    window.tabs.setCurrentIndex(0)
+    pump(app, lambda: abs(bar._ind_x - start_x) < 2, timeout_ms=1000)
+
+    btn = window.merge_tab.btn_run
+    check(isinstance(btn, MaterialButton), "主按钮使用 MaterialButton 支持涟漪反馈")
+    press_ev = QMouseEvent(
+        QEvent.MouseButtonPress,
+        QPointF(12, 12),
+        QPointF(12, 12),
+        Qt.LeftButton,
+        Qt.LeftButton,
+        Qt.NoModifier,
+    )
+    btn.mousePressEvent(press_ev)
+    check(btn._ripple_alpha > 0.0, "鼠标按下时触发 Material 涟漪扩散动画")
+
+    card = window.merge_tab.file_panel
+    QApplication.sendEvent(card, QEvent(QEvent.Enter))
+    check(card.property("hovered") is True, "鼠标悬停卡片触发海拔抬升状态")
+    QApplication.sendEvent(card, QEvent(QEvent.Leave))
+    check(card.property("hovered") is False, "鼠标离开卡片恢复默认投影")
+
+    # 2) 文件列表排序 / 上移下移 / 关键字筛选 + 合并页自动识别表头 & 快捷命名筹码
+    ledger_a = os.path.join(root, "台账_A.xlsx")
+    ledger_b = os.path.join(root, "台账_B.xlsx")
+    sales = os.path.join(root, "销售明细.xlsx")
+    merge = window.merge_tab
+    merge.file_panel.set_files([ledger_a, ledger_b])
+    merge.file_panel.sort_files("name_desc")
+    check([os.path.basename(p) for p in merge.file_panel.files()] == ["台账_B.xlsx", "台账_A.xlsx"],
+          "文件列表支持降序排列")
+    merge.file_panel.list_widget.item(1).setSelected(True)
+    merge.file_panel.move_selected(-1)
+    check([os.path.basename(p) for p in merge.file_panel.files()] == ["台账_A.xlsx", "台账_B.xlsx"],
+          "选中文件支持上移调整顺序")
+    merge.file_panel.filter_edit.setText("台账_B")
+    app.processEvents()
+    check(merge.file_panel.list_widget.item(0).isHidden() is True
+          and merge.file_panel.list_widget.item(1).isHidden() is False
+          and len(merge.file_panel.files()) == 2,
+          "文件名快速过滤仅隐藏显示项而不丢失列表中的待处理文件")
+    merge.file_panel.filter_edit.clear()
+
+    merge.header_spin.setValue(1)
+    merge._on_detect_header()
+    check(pump(app, lambda: merge.header_spin.value() == 2, timeout_ms=5000),
+          "合并页「自动识别」准确探测出第 2 行为表头")
+    merge.output_edit.setText(root)
+    merge.chip_folder.click()
+    check(merge.output_name_edit.text().endswith("_合并.xlsx"), "快捷筹码「用目录名」正确生成文件名")
+
+    # 3) 拆分页：自动识别表头 + 实时分组预览
+    window.tabs.setCurrentIndex(1)
+    app.processEvents()
+    split_tab = window.split_tab
+    split_tab.header_spin.setValue(1)
+    split_tab.file_picker.set_file(sales)
+    check(pump(app, lambda: split_tab.sheet_combo.count() > 0), "拆分页加载 Sheet")
+    split_tab._on_detect_header()
+    check(pump(app, lambda: split_tab.header_spin.value() == 2 and "区域" in _combo_items(split_tab.column_combo), timeout_ms=6000),
+          "拆分页「自动识别」正确定位表头并回填列名")
+    split_tab.column_combo.setCurrentText("区域")
+    check(pump(app, lambda: "预计" in split_tab.split_preview_label.text() and "浦东新区" in split_tab.split_preview_label.text(), timeout_ms=6000),
+          f"拆分页实时预览分组分布：{split_tab.split_preview_label.text()}")
+
+    # 4) 重命名页：快捷筹码 / 大小写 / 实时预览 / 一键撤销
+    window.tabs.setCurrentIndex(2)
+    app.processEvents()
+    rn = window.rename_tab
+    undo_dir = os.path.join(root, "undo_ux")
+    os.makedirs(undo_dir, exist_ok=True)
+    for fname in ("Alpha.xlsx", "Beta.xlsx"):
+        with open(os.path.join(undo_dir, fname), "w", encoding="utf-8") as fh:
+            fh.write(fname)
+    rn.file_panel.set_files([os.path.join(undo_dir, "Alpha.xlsx"), os.path.join(undo_dir, "Beta.xlsx")])
+    rn.chip_reset.click()
+    rn.live_preview_check.setChecked(True)
+    rn.prefix_edit.setText("2026_")
+    rn.case_combo.setCurrentIndex(rn.case_combo.findData("lower"))
+    check(pump(app, lambda: rn.table.rowCount() == 2 and rn.btn_execute.isEnabled(), timeout_ms=6000),
+          "开启实时预览后修改规则自动生成安全预览")
+    check(rn.table.item(0, 1).text() == "2026_alpha.xlsx", "大小写转换与前缀组合预览正确")
+    rn._on_execute()
+    check(wait_idle(app, window), "重命名执行完成")
+    check(rn.btn_undo.isEnabled() is True, "重命名完成后启用「撤销上次」按钮")
+    rn._on_undo()
+    check(wait_idle(app, window), "一键撤销完成")
+    check(sorted(os.listdir(undo_dir)) == ["Alpha.xlsx", "Beta.xlsx"], "撤销后磁盘文件名完整还原")
+    check(rn.btn_undo.isEnabled() is False, "撤销后禁用「撤销上次」防止重复撤销")
+
+    window.runner.shutdown(3000)
+    window.split_tab.shutdown_scans(3000)
+    window.merge_tab.shutdown_scans(3000)
+    window.close()
+    del window
+
+
 def main() -> int:
     stub_dialogs()
     # 必须在 QApplication 之前设置；否则 Qt 可能已初始化 QSettings，
@@ -705,6 +831,7 @@ def main() -> int:
 
         test_preferences_restored(app)
         test_close_waits_for_scan_thread(app, root)
+        test_motion_and_new_ux_interactions(app, root)
         print(f"\n全部通过：{PASSED} 项断言")
         return 0
     except AssertionError as exc:
@@ -718,6 +845,7 @@ def main() -> int:
             with mock.patch.object(QMessageBox, "question", staticmethod(lambda *a, **k: QMessageBox.Yes)):
                 window.runner.shutdown(5000)
                 window.split_tab.shutdown_scans(3000)
+                window.merge_tab.shutdown_scans(3000)
             window.close()
             app.processEvents()
         for attempt in range(6):
