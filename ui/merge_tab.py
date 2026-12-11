@@ -10,13 +10,13 @@ from typing import List, Optional
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
+    QComboBox,
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMessageBox,
-    QPushButton,
     QRadioButton,
     QSpinBox,
     QVBoxLayout,
@@ -24,12 +24,24 @@ from PySide6.QtWidgets import (
 )
 
 from core.common import has_illegal_filename_chars, is_reserved_filename
+from core.excel_guard import (
+    FORMULA_BLOCK_ALL,
+    FORMULA_EVALUATE_OR_BLOCK,
+    FORMULA_EVALUATE_OR_WARN,
+)
 from core.merger import MODE_MULTI_SHEET, MODE_SINGLE_SHEET, MergeOptions, MergeResult
-from workers.merge_worker import MergeWorker
+from workers.merge_worker import MergeHeaderDetectWorker, MergeWorker
 from workers.runner import TaskRunner
 
+from .motion import MaterialButton
 from .settings import user_settings
 from .widgets import BentoCard, BentoGrid, FileListPanel, make_scroll_area, open_output_location
+
+_FORMULA_ITEMS = (
+    ("读取公式实际值 · 异常阻止", FORMULA_EVALUATE_OR_BLOCK),
+    ("读取公式实际值 · 异常告警", FORMULA_EVALUATE_OR_WARN),
+    ("禁止含公式文件", FORMULA_BLOCK_ALL),
+)
 
 
 class MergeTab(QWidget):
@@ -41,20 +53,28 @@ class MergeTab(QWidget):
     def __init__(self, runner: TaskRunner, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.runner = runner
+        self.scan_runner = TaskRunner(runner.log_panel, self, manages_progress=False)
+        self._detect_token = 0
+        self._busy = False
         self._output_touched = False
         self._last_output = ""
         self._build_ui()
         self._load_settings()
         self._sync_mode()
 
+    def shutdown_scans(self, msecs: int = 3000) -> bool:
+        ok = self.scan_runner.shutdown(msecs, quiet=True)
+        self.scan_runner.release_finished()
+        return ok
+
     # ------------------------------------------------------------------
     def _build_ui(self) -> None:
         self.setObjectName("WorkspacePage")
         self.file_panel = FileListPanel(
             title="01  待合并文件",
-            subtitle="可拖入多个工作簿或整个文件夹，自动扫描并去重",
+            subtitle="支持拖入、Ctrl+V 粘贴、排序调整合并顺序",
             excel_only=True,
-            hint_text="把多个 Excel 文件或整个文件夹拖到这里",
+            hint_text="把多个 Excel 文件或整个文件夹拖到这里（支持 Ctrl+V 粘贴）",
         )
         self.file_panel.filesChanged.connect(self._on_files_changed)
         self.file_panel.message.connect(self._log)
@@ -67,25 +87,44 @@ class MergeTab(QWidget):
         self.mode_group.addButton(self.radio_single)
         self.mode_group.addButton(self.radio_multi)
         self.radio_single.toggled.connect(self._sync_mode)
+
+        self.all_sheets_check = QCheckBox("合并每个文件的全部工作表")
+        self.all_sheets_check.setToolTip(
+            "勾选后遍历每个工作簿中的所有 Sheet（自动忽略工作表序号设置）"
+        )
+        self.all_sheets_check.toggled.connect(self._sync_mode)
+
         mode_box.body.addWidget(self.radio_single)
         mode_box.body.addWidget(self.radio_multi)
+        mode_box.body.addWidget(self.all_sheets_check)
+        mode_box.body.addStretch(1)
 
-        style_box = BentoCard("03  表头与样式", parent=self)
+        style_box = BentoCard("03  表头、样式与校验", parent=self)
         self.header_spin = QSpinBox()
         self.header_spin.setRange(1, 9999)
         self.header_spin.setValue(1)
+        self.header_spin.setMaximumWidth(76)
         self.header_spin.setToolTip("表头所在行号，兼容带大标题的台账（默认第 1 行）")
+
+        self.btn_detect_header = MaterialButton("自动识别")
+        self.btn_detect_header.setObjectName("ChipButton")
+        self.btn_detect_header.setToolTip("自动扫描首份文件并识别真实表头行号")
+        self.btn_detect_header.setEnabled(False)
+        self.btn_detect_header.clicked.connect(self._on_detect_header)
+
         self.sheet_spin = QSpinBox()
         self.sheet_spin.setRange(1, 99)
         self.sheet_spin.setValue(1)
+        self.sheet_spin.setMaximumWidth(76)
         self.sheet_spin.setToolTip("每个文件读取第几个工作表（默认第 1 个）")
 
         parameter_row = QHBoxLayout()
-        parameter_row.setSpacing(8)
+        parameter_row.setSpacing(6)
         parameter_row.addWidget(QLabel("表头行"))
         parameter_row.addWidget(self.header_spin, 1)
-        parameter_row.addSpacing(8)
-        parameter_row.addWidget(QLabel("工作表序号"))
+        parameter_row.addWidget(self.btn_detect_header)
+        parameter_row.addSpacing(4)
+        parameter_row.addWidget(QLabel("工作表"))
         parameter_row.addWidget(self.sheet_spin, 1)
         style_box.body.addLayout(parameter_row)
 
@@ -97,17 +136,30 @@ class MergeTab(QWidget):
         self.keep_style_check.toggled.connect(self._on_keep_style_toggled)
         style_box.body.addWidget(self.keep_style_check)
 
-        self.source_check = QCheckBox("新增来源文件名列（仅模式 A）")
+        self.source_check = QCheckBox("新增来源列（仅模式 A）")
         self.source_check.toggled.connect(self._sync_source)
         self.source_name_edit = QLineEdit("来源文件名")
         self.source_name_edit.setEnabled(False)
-        self.source_name_edit.setMaximumWidth(180)
+        self.source_name_edit.setMaximumWidth(150)
         self.source_name_edit.setToolTip("新增来源列的表头名称")
         source_row = QHBoxLayout()
-        source_row.setSpacing(8)
+        source_row.setSpacing(6)
         source_row.addWidget(self.source_check)
-        source_row.addWidget(self.source_name_edit)
+        source_row.addWidget(self.source_name_edit, 1)
         style_box.body.addLayout(source_row)
+
+        self.formula_combo = QComboBox()
+        for label, value in _FORMULA_ITEMS:
+            self.formula_combo.addItem(label, value)
+        self.formula_combo.setToolTip(
+            "遇到缺少缓存的公式时自动本地求值；遇到公式错误(#DIV/0!等)或外部引用时按此策略处理"
+        )
+        formula_row = QHBoxLayout()
+        formula_row.setSpacing(8)
+        formula_row.addWidget(QLabel("公式校验"))
+        formula_row.addWidget(self.formula_combo, 1)
+        style_box.body.addLayout(formula_row)
+        style_box.body.addStretch(1)
 
         self.engine_label = QLabel("pandas · 极速")
         self.engine_label.setObjectName("EngineBadge")
@@ -122,33 +174,52 @@ class MergeTab(QWidget):
         self.output_name_edit.setToolTip("只需填写文件名；省略 .xlsx 时会自动补充")
         self.output_name_edit.textEdited.connect(self._on_output_edited)
 
-        self.btn_browse = QPushButton("选择…")
+        self.btn_browse = MaterialButton("选择…")
         self.btn_browse.setObjectName("TonalButton")
         self.btn_browse.clicked.connect(self._on_browse_output)
-        self.btn_open_result = QPushButton("打开目录")
+
+        self.chip_date = MaterialButton("+日期")
+        self.chip_date.setObjectName("ChipButton")
+        self.chip_date.setToolTip("在文件名中追加当前日期 (YYYYMMDD)")
+        self.chip_date.clicked.connect(lambda: self._apply_name_chip("date"))
+
+        self.chip_time = MaterialButton("+时间")
+        self.chip_time.setObjectName("ChipButton")
+        self.chip_time.setToolTip("在文件名中追加当前日期时间 (YYYYMMDD_HHMM)")
+        self.chip_time.clicked.connect(lambda: self._apply_name_chip("time"))
+
+        self.chip_folder = MaterialButton("用目录名")
+        self.chip_folder.setObjectName("ChipButton")
+        self.chip_folder.setToolTip("使用保存目录名称作为输出文件名")
+        self.chip_folder.clicked.connect(lambda: self._apply_name_chip("folder"))
+
+        self.btn_open_result = MaterialButton("打开目录")
         self.btn_open_result.setObjectName("QuietButton")
         self.btn_open_result.setEnabled(False)
-        self.btn_open_result.setMinimumWidth(100)
+        self.btn_open_result.setMinimumWidth(88)
         self.btn_open_result.clicked.connect(self._on_open_result)
 
         out_form = QFormLayout()
         out_form.setHorizontalSpacing(10)
-        out_form.setVerticalSpacing(8)
+        out_form.setVerticalSpacing(7)
         path_row = QHBoxLayout()
         path_row.setSpacing(8)
         path_row.addWidget(self.output_edit, 1)
         path_row.addWidget(self.btn_browse)
         name_row = QHBoxLayout()
-        name_row.setSpacing(8)
+        name_row.setSpacing(6)
         name_row.addWidget(self.output_name_edit, 1)
+        name_row.addWidget(self.chip_date)
+        name_row.addWidget(self.chip_time)
+        name_row.addWidget(self.chip_folder)
         name_row.addWidget(self.btn_open_result)
         out_form.addRow("保存目录", path_row)
         out_form.addRow("文件命名", name_row)
         output_box.body.addLayout(out_form)
 
-        self.btn_run = QPushButton("开始合并")
+        self.btn_run = MaterialButton("开始合并")
         self.btn_run.setObjectName("PrimaryButton")
-        self.btn_run.setMinimumHeight(38)
+        self.btn_run.setMinimumHeight(36)
         self.btn_run.clicked.connect(self._on_run)
         output_box.add_action(self.btn_run)
 
@@ -159,7 +230,7 @@ class MergeTab(QWidget):
         self.bento_grid.add_card(output_box, 2, 0, 12)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(0, 6, 0, 0)
+        root.setContentsMargins(0, 2, 0, 0)
         root.addWidget(make_scroll_area(self, self.bento_grid), 1)
 
     # ------------------------------------------------------------------
@@ -170,11 +241,16 @@ class MergeTab(QWidget):
         mode = settings.value("merge/mode", MODE_SINGLE_SHEET, type=str)
         self.radio_multi.setChecked(mode == MODE_MULTI_SHEET)
         self.radio_single.setChecked(mode != MODE_MULTI_SHEET)
+        self.all_sheets_check.setChecked(settings.value("merge/merge_all_sheets", False, type=bool))
         self.header_spin.setValue(settings.value("merge/header_row", 1, type=int))
         self.sheet_spin.setValue(settings.value("merge/sheet_index", 1, type=int))
         self.keep_style_check.setChecked(settings.value("merge/keep_style", False, type=bool))
         self.source_check.setChecked(settings.value("merge/add_source", False, type=bool))
         self.source_name_edit.setText(settings.value("merge/source_name", "来源文件名", type=str))
+        policy = settings.value("merge/formula_policy", FORMULA_EVALUATE_OR_BLOCK, type=str)
+        idx = self.formula_combo.findData(policy)
+        if idx >= 0:
+            self.formula_combo.setCurrentIndex(idx)
         self.file_panel.recursive_check.setChecked(
             settings.value("merge/recursive", True, type=bool)
         )
@@ -182,7 +258,7 @@ class MergeTab(QWidget):
         output_dir = settings.value("merge/output_dir", "", type=str).strip()
         output_name = settings.value("merge/output_name", "", type=str).strip()
         if not output_dir and output:
-            output_dir = os.path.dirname(output)  # 迁移旧版“完整输出路径”配置
+            output_dir = os.path.dirname(output)
         if not output_name and output:
             output_name = os.path.basename(output)
         if output_dir:
@@ -196,11 +272,13 @@ class MergeTab(QWidget):
         settings.setValue(
             "merge/mode", MODE_SINGLE_SHEET if self.radio_single.isChecked() else MODE_MULTI_SHEET
         )
+        settings.setValue("merge/merge_all_sheets", self.all_sheets_check.isChecked())
         settings.setValue("merge/header_row", self.header_spin.value())
         settings.setValue("merge/sheet_index", self.sheet_spin.value())
         settings.setValue("merge/keep_style", self.keep_style_check.isChecked())
         settings.setValue("merge/add_source", self.source_check.isChecked())
         settings.setValue("merge/source_name", self.source_name_edit.text())
+        settings.setValue("merge/formula_policy", self.formula_combo.currentData())
         settings.setValue("merge/recursive", self.file_panel.recursive_check.isChecked())
         settings.setValue("merge/output_dir", self.output_edit.text().strip())
         settings.setValue("merge/output_name", self.output_name_edit.text().strip())
@@ -211,7 +289,8 @@ class MergeTab(QWidget):
     # ------------------------------------------------------------------
     def _sync_mode(self) -> None:
         is_single = self.radio_single.isChecked()
-        self.source_check.setEnabled(is_single)
+        self.source_check.setEnabled(is_single and not self._busy)
+        self.sheet_spin.setEnabled(not self.all_sheets_check.isChecked() and not self._busy)
         if not is_single:
             self.source_name_edit.setEnabled(False)
         else:
@@ -219,7 +298,9 @@ class MergeTab(QWidget):
         self._update_engine_label()
 
     def _sync_source(self) -> None:
-        self.source_name_edit.setEnabled(self.radio_single.isChecked() and self.source_check.isChecked())
+        self.source_name_edit.setEnabled(
+            not self._busy and self.radio_single.isChecked() and self.source_check.isChecked()
+        )
 
     def _on_keep_style_toggled(self) -> None:
         self._update_engine_label()
@@ -236,12 +317,61 @@ class MergeTab(QWidget):
             self.engine_label.setToolTip("仅保留数据，不保留字体、底色、边框等样式")
 
     def _on_files_changed(self, files: List[str]) -> None:
+        self.btn_detect_header.setEnabled(bool(files) and not self._busy)
         if self._output_touched or not files:
             return
         folder = os.path.dirname(files[0])
         stamp = datetime.now().strftime("%Y%m%d_%H%M")
         self.output_edit.setText(folder)
         self.output_name_edit.setText(f"合并结果_{stamp}.xlsx")
+
+    def _on_detect_header(self) -> None:
+        files = self.file_panel.files()
+        if not files:
+            return
+        self._detect_token += 1
+        token = self._detect_token
+        sheet_idx = 0 if self.all_sheets_check.isChecked() else self.sheet_spin.value() - 1
+        worker = MergeHeaderDetectWorker(files[0], sheet_idx)
+        self.scan_runner.start(
+            worker,
+            on_success=lambda res, t=token: self._on_header_detected(res, t),
+            on_failed=lambda msg, t=token: self._on_detect_failed(msg, t),
+            chain=True,
+        )
+
+    def _on_header_detected(self, result: object, token: int) -> None:
+        if token != self._detect_token or not isinstance(result, tuple):
+            return
+        row_num, columns = result
+        if not self._busy:
+            self.header_spin.setValue(int(row_num))
+        preview = "、".join(columns[:6]) + ("…" if len(columns) > 6 else "")
+        self._log(f"自动识别表头：第 {row_num} 行（{preview}）", "success")
+
+    def _on_detect_failed(self, message: str, token: int) -> None:
+        if token != self._detect_token:
+            return
+        self._log(f"表头识别失败：{message}", "warn")
+
+    def _apply_name_chip(self, kind: str) -> None:
+        raw = self.output_name_edit.text().strip() or "合并结果.xlsx"
+        has_ext = raw.lower().endswith(".xlsx")
+        stem = raw[:-5] if has_ext else raw
+        if kind == "date":
+            tag = datetime.now().strftime("%Y%m%d")
+            if not stem.endswith(tag):
+                stem = f"{stem}_{tag}"
+        elif kind == "time":
+            tag = datetime.now().strftime("%Y%m%d_%H%M")
+            if not stem.endswith(tag):
+                stem = f"{stem}_{tag}"
+        elif kind == "folder":
+            folder = self.output_edit.text().strip()
+            base = os.path.basename(os.path.normpath(folder)) if folder else ""
+            stem = f"{base}_合并" if base else "合并结果"
+        self.output_name_edit.setText(f"{stem}.xlsx")
+        self._output_touched = True
 
     def _on_output_edited(self, _text: str) -> None:
         self._output_touched = True
@@ -309,6 +439,8 @@ class MergeTab(QWidget):
             add_source_column=source_col,
             source_column_name=self.source_name_edit.text().strip() or "来源文件名",
             sheet_index=self.sheet_spin.value() - 1,
+            formula_policy=str(self.formula_combo.currentData() or FORMULA_EVALUATE_OR_BLOCK),
+            merge_all_sheets=self.all_sheets_check.isChecked(),
         )
 
     def _on_run(self) -> None:
@@ -354,21 +486,28 @@ class MergeTab(QWidget):
     # ------------------------------------------------------------------
     def set_busy(self, busy: bool) -> None:
         """任务执行期间禁用所有操作控件。"""
+        self._busy = busy
         self.file_panel.set_controls_enabled(not busy)
         for widget in (
             self.radio_single,
             self.radio_multi,
+            self.all_sheets_check,
             self.header_spin,
             self.sheet_spin,
             self.keep_style_check,
             self.source_check,
             self.source_name_edit,
+            self.formula_combo,
             self.output_edit,
             self.output_name_edit,
             self.btn_browse,
+            self.chip_date,
+            self.chip_time,
+            self.chip_folder,
             self.btn_run,
         ):
             widget.setEnabled(not busy)
+        self.btn_detect_header.setEnabled(not busy and bool(self.file_panel.files()))
         self.btn_open_result.setEnabled(not busy and bool(self._last_output))
         if not busy:
             self._sync_mode()

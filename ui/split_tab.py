@@ -4,7 +4,9 @@
 动态联动链路（全部走后台线程，不卡界面）：
 
 ``拖入/选择文件`` → ``SheetScanWorker`` → 填充 Sheet 下拉框
-``Sheet / 表头行变化`` → ``ColumnScanWorker`` → 填充"拆分依据列"下拉框
+``Sheet / 表头行变化`` → ``ColumnScanWorker`` → 填充"拆分依据列"下拉框（支持模糊筛选）
+``点击自动识别`` → ``HeaderDetectWorker`` → 自动定位最佳表头行
+``拆分列变化`` → ``SplitPreviewWorker`` → 实时预览分组数量与公式告警
 ``点击开始`` → ``SplitWorker`` → 日志 + 结果弹窗
 """
 
@@ -14,30 +16,51 @@ import os
 from datetime import datetime
 from typing import List, Optional
 
+from PySide6.QtCore import QTimer, Qt
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QCompleter,
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMessageBox,
-    QPushButton,
     QRadioButton,
     QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
+from core.common import EMPTY_KEY_LABEL, has_illegal_filename_chars, is_reserved_filename
+from core.excel_guard import (
+    FORMULA_BLOCK_ALL,
+    FORMULA_EVALUATE_OR_BLOCK,
+    FORMULA_EVALUATE_OR_WARN,
+    SplitColumnPreview,
+)
 from core.splitter import MODE_FILES, MODE_SHEETS, SplitOptions, SplitResult
 from workers.runner import TaskRunner
-from workers.split_worker import ColumnScanWorker, SheetScanWorker, SplitWorker
+from workers.split_worker import (
+    ColumnScanWorker,
+    HeaderDetectWorker,
+    SheetScanWorker,
+    SplitPreviewWorker,
+    SplitWorker,
+)
 
 from .drop_list import SingleFilePicker
+from .motion import MaterialButton
 from .settings import user_settings
 from .widgets import BentoCard, BentoGrid, make_scroll_area, open_output_location
+
+_FORMULA_ITEMS = (
+    ("读取公式实际值 · 异常阻止", FORMULA_EVALUATE_OR_BLOCK),
+    ("读取公式实际值 · 异常告警", FORMULA_EVALUATE_OR_WARN),
+    ("禁止含公式文件", FORMULA_BLOCK_ALL),
+)
 
 
 class SplitTab(QWidget):
@@ -46,20 +69,27 @@ class SplitTab(QWidget):
     def __init__(self, runner: TaskRunner, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.runner = runner
-        # 扫描任务用独立的调度器，避免与拆分主任务互斥；
-        # 它不驱动进度条、不发忙碌信号，所以不会干扰正在运行的主任务
         self.scan_runner = TaskRunner(runner.log_panel, self, manages_progress=False)
         self._output_touched = False
-        self._busy = False                 # 主任务是否正在执行（防止迟到的扫描回调恢复控件）
+        self._busy = False
         self._sheet_scan_token = 0
         self._column_scan_token = 0
+        self._detect_token = 0
+        self._preview_token = 0
         self._last_output = ""
+
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(220)
+        self._preview_timer.timeout.connect(self._run_split_preview)
+
         self._build_ui()
         self._load_settings()
         self._sync_mode()
 
     def shutdown_scans(self, msecs: int = 3000) -> bool:
         """关闭窗口前等待扫描线程退出（必须在窗口销毁前调用）。"""
+        self._preview_timer.stop()
         ok = self.scan_runner.shutdown(msecs, quiet=True)
         self.scan_runner.release_finished()
         return ok
@@ -67,7 +97,11 @@ class SplitTab(QWidget):
     # ------------------------------------------------------------------
     def _build_ui(self) -> None:
         self.setObjectName("WorkspacePage")
-        source_box = BentoCard("01  源文件", "一次处理一个工作簿，选择后自动读取结构", self)
+        source_box = BentoCard("01  源文件", "一次处理一个工作簿，选择后自动读取工作表与列名", self)
+        self.file_badge = QLabel("未选择文件", self)
+        self.file_badge.setObjectName("InfoBadge")
+        source_box.add_action(self.file_badge)
+
         self.file_picker = SingleFilePicker("选择要拆分的 Excel 文件")
         self.file_picker.fileChanged.connect(self._on_file_changed)
         self.file_picker.rejectedPaths.connect(self._on_rejected_paths)
@@ -77,30 +111,60 @@ class SplitTab(QWidget):
         self.sheet_combo = QComboBox()
         self.sheet_combo.setEnabled(False)
         self.sheet_combo.currentTextChanged.connect(self._on_sheet_or_header_changed)
+
         self.header_spin = QSpinBox()
         self.header_spin.setRange(1, 9999)
         self.header_spin.setValue(1)
         self.header_spin.valueChanged.connect(self._on_sheet_or_header_changed)
+
+        self.btn_detect_header = MaterialButton("自动识别")
+        self.btn_detect_header.setObjectName("ChipButton")
+        self.btn_detect_header.setEnabled(False)
+        self.btn_detect_header.setToolTip("自动识别真实表头所在行（跳过大标题行与空行）")
+        self.btn_detect_header.clicked.connect(self._on_detect_header)
+
+        header_row_layout = QHBoxLayout()
+        header_row_layout.setSpacing(6)
+        header_row_layout.addWidget(self.header_spin, 1)
+        header_row_layout.addWidget(self.btn_detect_header)
+
         self.column_combo = QComboBox()
         self.column_combo.setEnabled(False)
-        self.btn_rescan = QPushButton("重新读取")
+        self.column_combo.setEditable(True)
+        self.column_combo.setInsertPolicy(QComboBox.NoInsert)
+        if self.column_combo.lineEdit() is not None:
+            self.column_combo.lineEdit().setPlaceholderText("输入关键字模糊筛选或选择拆分列…")
+        self._column_completer = QCompleter(self.column_combo.model(), self.column_combo)
+        self._column_completer.setFilterMode(Qt.MatchContains)
+        self._column_completer.setCaseSensitivity(Qt.CaseInsensitive)
+        self._column_completer.setCompletionMode(QCompleter.PopupCompletion)
+        self.column_combo.setCompleter(self._column_completer)
+        self.column_combo.currentTextChanged.connect(self._schedule_split_preview)
+
+        self.btn_rescan = MaterialButton("重新读取")
         self.btn_rescan.setObjectName("TonalButton")
         self.btn_rescan.setEnabled(False)
         self.btn_rescan.clicked.connect(self._scan_columns)
 
         col_row = QHBoxLayout()
-        col_row.setSpacing(8)
+        col_row.setSpacing(6)
         col_row.addWidget(self.column_combo, 1)
         col_row.addWidget(self.btn_rescan)
+
         form = QFormLayout()
         form.setHorizontalSpacing(10)
-        form.setVerticalSpacing(8)
+        form.setVerticalSpacing(7)
         form.addRow("工作表", self.sheet_combo)
-        form.addRow("表头行", self.header_spin)
+        form.addRow("表头行", header_row_layout)
         form.addRow("拆分依据列", col_row)
         link_box.body.addLayout(form)
 
-        mode_box = BentoCard("03  拆分方式", parent=self)
+        self.split_preview_label = QLabel("选择文件与拆分列后可实时预览分组分布")
+        self.split_preview_label.setObjectName("SplitPreviewPill")
+        self.split_preview_label.setWordWrap(True)
+        link_box.body.addWidget(self.split_preview_label)
+
+        mode_box = BentoCard("03  拆分方式与校验", parent=self)
         self.radio_files = QRadioButton("模式 A · 按列值拆为多个独立 .xlsx 文件")
         self.radio_sheets = QRadioButton("模式 B · 拆为同一工作簿中的多个 Sheet")
         self.radio_files.setChecked(True)
@@ -118,6 +182,28 @@ class SplitTab(QWidget):
         )
         self.keep_style_check.toggled.connect(self._update_engine_label)
         mode_box.body.addWidget(self.keep_style_check)
+
+        self.empty_label_edit = QLineEdit(EMPTY_KEY_LABEL)
+        self.empty_label_edit.setMaximumWidth(110)
+        self.empty_label_edit.setPlaceholderText("未分类")
+        self.empty_label_edit.setToolTip("拆分依据列为空值时归入该分组名称")
+        self.empty_label_edit.textChanged.connect(self._schedule_split_preview)
+
+        self.formula_combo = QComboBox()
+        for label, value in _FORMULA_ITEMS:
+            self.formula_combo.addItem(label, value)
+        self.formula_combo.currentIndexChanged.connect(self._schedule_split_preview)
+
+        guard_row = QHBoxLayout()
+        guard_row.setSpacing(6)
+        guard_row.addWidget(QLabel("空值归类"))
+        guard_row.addWidget(self.empty_label_edit)
+        guard_row.addSpacing(4)
+        guard_row.addWidget(QLabel("公式校验"))
+        guard_row.addWidget(self.formula_combo, 1)
+        mode_box.body.addLayout(guard_row)
+        mode_box.body.addStretch(1)
+
         self.engine_label = QLabel("pandas · 极速")
         self.engine_label.setObjectName("EngineBadge")
         mode_box.add_action(self.engine_label)
@@ -126,7 +212,7 @@ class SplitTab(QWidget):
         self.dir_edit = QLineEdit()
         self.dir_edit.setPlaceholderText("模式 A：拆分结果保存目录")
         self.dir_edit.textEdited.connect(self._on_output_edited)
-        self.btn_browse_dir = QPushButton("选择…")
+        self.btn_browse_dir = MaterialButton("选择…")
         self.btn_browse_dir.setObjectName("TonalButton")
         self.btn_browse_dir.clicked.connect(self._on_browse_dir)
         dir_row = QHBoxLayout()
@@ -137,7 +223,7 @@ class SplitTab(QWidget):
         self.file_edit = QLineEdit()
         self.file_edit.setPlaceholderText("模式 B：输出工作簿 .xlsx 路径")
         self.file_edit.textEdited.connect(self._on_output_edited)
-        self.btn_browse_file = QPushButton("选择…")
+        self.btn_browse_file = MaterialButton("选择…")
         self.btn_browse_file.setObjectName("TonalButton")
         self.btn_browse_file.clicked.connect(self._on_browse_file)
         file_row = QHBoxLayout()
@@ -147,30 +233,30 @@ class SplitTab(QWidget):
 
         out_form = QFormLayout()
         out_form.setHorizontalSpacing(10)
-        out_form.setVerticalSpacing(8)
+        out_form.setVerticalSpacing(7)
         out_form.addRow("输出目录", dir_row)
         out_form.addRow("输出工作簿", file_row)
         output_box.body.addLayout(out_form)
 
-        self.btn_open_result = QPushButton("打开目录")
+        self.btn_open_result = MaterialButton("打开目录")
         self.btn_open_result.setObjectName("QuietButton")
         self.btn_open_result.setEnabled(False)
         self.btn_open_result.clicked.connect(self._on_open_result)
-        self.btn_run = QPushButton("开始拆分")
+        self.btn_run = MaterialButton("开始拆分")
         self.btn_run.setObjectName("PrimaryButton")
-        self.btn_run.setMinimumHeight(38)
+        self.btn_run.setMinimumHeight(36)
         self.btn_run.clicked.connect(self._on_run)
         output_box.add_action(self.btn_open_result)
         output_box.add_action(self.btn_run)
 
         self.bento_grid = BentoGrid(self)
         self.bento_grid.add_card(source_box, 0, 0, 12)
-        self.bento_grid.add_card(link_box, 1, 0, 5)
-        self.bento_grid.add_card(mode_box, 1, 5, 7)
+        self.bento_grid.add_card(link_box, 1, 0, 6)
+        self.bento_grid.add_card(mode_box, 1, 6, 6)
         self.bento_grid.add_card(output_box, 2, 0, 12)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(0, 6, 0, 0)
+        root.setContentsMargins(0, 2, 0, 0)
         root.addWidget(make_scroll_area(self, self.bento_grid), 1)
 
     # ------------------------------------------------------------------
@@ -183,6 +269,13 @@ class SplitTab(QWidget):
         self.radio_files.setChecked(mode != MODE_SHEETS)
         self.header_spin.setValue(settings.value("split/header_row", 1, type=int))
         self.keep_style_check.setChecked(settings.value("split/keep_style", False, type=bool))
+        empty_label = settings.value("split/empty_label", EMPTY_KEY_LABEL, type=str).strip()
+        if empty_label:
+            self.empty_label_edit.setText(empty_label)
+        policy = settings.value("split/formula_policy", FORMULA_EVALUATE_OR_BLOCK, type=str)
+        idx = self.formula_combo.findData(policy)
+        if idx >= 0:
+            self.formula_combo.setCurrentIndex(idx)
         output_dir = settings.value("split/output_dir", "", type=str).strip()
         output_path = settings.value("split/output_path", "", type=str).strip()
         if output_dir:
@@ -196,6 +289,8 @@ class SplitTab(QWidget):
         settings.setValue("split/mode", MODE_FILES if self.radio_files.isChecked() else MODE_SHEETS)
         settings.setValue("split/header_row", self.header_spin.value())
         settings.setValue("split/keep_style", self.keep_style_check.isChecked())
+        settings.setValue("split/empty_label", self.empty_label_edit.text().strip() or EMPTY_KEY_LABEL)
+        settings.setValue("split/formula_policy", self.formula_combo.currentData())
         settings.setValue("split/output_dir", self.dir_edit.text().strip())
         settings.setValue("split/output_path", self.file_edit.text().strip())
 
@@ -205,17 +300,30 @@ class SplitTab(QWidget):
     def _log(self, message: str, level: str = "info") -> None:
         self.runner.log(message, level)
 
+    def _set_preview_pill(self, text: str, state: str = "idle") -> None:
+        self.split_preview_label.setText(text)
+        self.split_preview_label.setProperty("state", state)
+        self.split_preview_label.style().unpolish(self.split_preview_label)
+        self.split_preview_label.style().polish(self.split_preview_label)
+
     def _on_file_changed(self, path: str) -> None:
         self.sheet_combo.clear()
         self.column_combo.clear()
         self.sheet_combo.setEnabled(False)
         self.column_combo.setEnabled(False)
         self.btn_rescan.setEnabled(False)
-        # 作废上一份文件尚未返回的"列名扫描"结果，避免旧列名短暂回填
+        self.btn_detect_header.setEnabled(False)
         self._column_scan_token += 1
+        self._preview_token += 1
+        self._preview_timer.stop()
 
         if not path:
+            self.file_badge.setText("未选择文件")
+            self._set_preview_pill("选择文件与拆分列后可实时预览分组分布")
             return
+
+        self.file_badge.setText(f"读取中：{os.path.basename(path)}")
+        self._set_preview_pill("正在扫描工作表结构…")
 
         if not self._output_touched:
             folder = os.path.dirname(path)
@@ -238,8 +346,6 @@ class SplitTab(QWidget):
         self._sheet_scan_token += 1
         token = self._sheet_scan_token
         worker = SheetScanWorker(path)
-        # chain=True：上一份文件的扫描可能还没结束，不等它，直接并行启动；
-        # 过期结果由 token 在回调里丢弃。否则"快速连续换文件"会让新文件的扫描被忙碌检查挡掉
         self.scan_runner.start(
             worker,
             on_success=lambda result, t=token: self._on_sheets_loaded(result, t),
@@ -251,26 +357,54 @@ class SplitTab(QWidget):
 
     def _on_sheets_loaded(self, result: object, token: int = 0) -> None:
         if token and token != self._sheet_scan_token:
-            return  # 过期结果（用户已换文件），丢弃
+            return
 
         names: List[str] = list(result or [])
         self.sheet_combo.blockSignals(True)
         self.sheet_combo.clear()
         self.sheet_combo.addItems(names)
         self.sheet_combo.blockSignals(False)
+        self.file_badge.setText(f"共 {len(names)} 个工作表" if names else "无可用工作表")
 
         if self._busy:
-            return  # 主任务执行期间只更新数据，不恢复控件、不接力扫描
+            return
         self.sheet_combo.setEnabled(bool(names))
         self.btn_rescan.setEnabled(bool(names))
+        self.btn_detect_header.setEnabled(bool(names))
         if names:
-            # 接力启动：此时上一个扫描线程可能尚未完全退出
             self._scan_columns()
 
     def _on_sheet_or_header_changed(self, *_args) -> None:
         if self.sheet_combo.count() == 0 or not self.file_picker.file_path:
             return
         self._scan_columns()
+
+    def _on_detect_header(self) -> None:
+        path = self.file_picker.file_path
+        sheet = self.sheet_combo.currentText()
+        if not path or not sheet:
+            return
+        self._detect_token += 1
+        token = self._detect_token
+        worker = HeaderDetectWorker(path, sheet)
+        self.scan_runner.start(
+            worker,
+            on_success=lambda res, t=token: self._on_header_detected(res, t),
+            on_failed=lambda msg, t=token: self._on_scan_failed(msg, t, self._detect_token),
+            chain=True,
+        )
+
+    def _on_header_detected(self, result: object, token: int) -> None:
+        if token != self._detect_token or not isinstance(result, tuple):
+            return
+        row_num, columns = result
+        if self._busy:
+            return
+        self.header_spin.blockSignals(True)
+        self.header_spin.setValue(int(row_num))
+        self.header_spin.blockSignals(False)
+        self._on_columns_loaded(columns, self._column_scan_token)
+        self._log(f"自动识别表头：第 {row_num} 行（共 {len(columns)} 列）", "success")
 
     def _scan_columns(self) -> None:
         path = self.file_picker.file_path
@@ -291,30 +425,91 @@ class SplitTab(QWidget):
 
     def _on_columns_loaded(self, result: object, token: int = 0) -> None:
         if token and token != self._column_scan_token:
-            return  # 过期结果，丢弃
+            return
 
         columns: List[str] = list(result or [])
         current = self.column_combo.currentText()
+        self.column_combo.blockSignals(True)
         self.column_combo.clear()
         self.column_combo.addItems(columns)
         if current and current in columns:
             self.column_combo.setCurrentText(current)
+        elif columns:
+            self.column_combo.setCurrentIndex(0)
+        self.column_combo.blockSignals(False)
+        self._column_completer.setModel(self.column_combo.model())
+
         if not self._busy:
             self.column_combo.setEnabled(bool(columns))
+        if columns:
+            self._schedule_split_preview()
+        else:
+            self._set_preview_pill("当前表头行未检测到有效列名", "warn")
+
+    def _schedule_split_preview(self, *_args) -> None:
+        path = self.file_picker.file_path
+        sheet = self.sheet_combo.currentText()
+        col = self.column_combo.currentText().strip()
+        if not path or not sheet or not col:
+            return
+        valid_cols = [self.column_combo.itemText(i) for i in range(self.column_combo.count())]
+        if valid_cols and col not in valid_cols:
+            return
+        self._preview_timer.start()
+
+    def _run_split_preview(self) -> None:
+        path = self.file_picker.file_path
+        sheet = self.sheet_combo.currentText()
+        col = self.column_combo.currentText().strip()
+        if not path or not sheet or not col:
+            return
+        self._preview_token += 1
+        token = self._preview_token
+        worker = SplitPreviewWorker(
+            path,
+            sheet,
+            self.header_spin.value(),
+            col,
+            empty_label=self.empty_label_edit.text().strip() or EMPTY_KEY_LABEL,
+            formula_policy=str(self.formula_combo.currentData() or FORMULA_EVALUATE_OR_BLOCK),
+        )
+        self.scan_runner.start(
+            worker,
+            on_success=lambda res, t=token: self._on_split_preview_ready(res, t),
+            on_failed=lambda _msg, _t=token: None,
+            chain=True,
+        )
+
+    def _on_split_preview_ready(self, result: object, token: int) -> None:
+        if token != self._preview_token or not isinstance(result, SplitColumnPreview):
+            return
+        if result.total_rows == 0:
+            self._set_preview_pill("当前工作表在所选表头行之后没有数据行", "warn")
+            return
+        samples = " · ".join(f"{k}({cnt})" for k, cnt in result.top_groups[:5])
+        if result.group_count > 5:
+            samples += "…"
+        summary = f"预计 {result.group_count} 组 · {result.total_rows} 行：{samples}"
+        if result.formula_warning:
+            self._set_preview_pill(f"{summary}  |  ⚠ {result.formula_warning}", "warn")
+        else:
+            self._set_preview_pill(summary, "success")
 
     def _on_scan_failed(self, message: str, token: int, current_token: int) -> None:
         if token != current_token:
-            return  # 用户已切换文件/Sheet/表头行，旧任务的失败不再打断当前操作
+            return
+        self.file_badge.setText("读取失败")
+        self._set_preview_pill("文件或工作表读取失败", "danger")
         self._log(f"读取失败：{message}", "error")
         QMessageBox.critical(self, "读取失败", message)
 
     # ------------------------------------------------------------------
     def _sync_mode(self) -> None:
         is_files = self.radio_files.isChecked()
-        self.dir_edit.setEnabled(is_files)
-        self.btn_browse_dir.setEnabled(is_files)
-        self.file_edit.setEnabled(not is_files)
-        self.btn_browse_file.setEnabled(not is_files)
+        self.dir_edit.setEnabled(is_files and not self._busy)
+        self.btn_browse_dir.setEnabled(is_files and not self._busy)
+        self.file_edit.setEnabled(not is_files and not self._busy)
+        self.btn_browse_file.setEnabled(not is_files and not self._busy)
         self._update_engine_label()
 
     def _update_engine_label(self) -> None:
@@ -355,27 +550,45 @@ class SplitTab(QWidget):
         if not self.sheet_combo.currentText():
             QMessageBox.warning(self, "提示", "未读取到工作表，请检查文件")
             return None
-        if not self.column_combo.currentText():
+        split_col = self.column_combo.currentText().strip()
+        if not split_col:
             QMessageBox.warning(self, "提示", "请选择拆分依据列")
+            return None
+        valid_cols = [self.column_combo.itemText(i) for i in range(self.column_combo.count())]
+        if valid_cols and split_col not in valid_cols:
+            QMessageBox.warning(self, "提示", f"未找到列名「{split_col}」，请从下拉列表中选择有效列名")
             return None
 
         is_files = self.radio_files.isChecked()
-        if is_files and not self.dir_edit.text().strip():
+        out_dir = self.dir_edit.text().strip()
+        out_file = self.file_edit.text().strip()
+        if is_files and not out_dir:
             QMessageBox.warning(self, "提示", "请指定输出目录")
             return None
-        if not is_files and not self.file_edit.text().strip():
-            QMessageBox.warning(self, "提示", "请指定输出工作簿路径")
-            return None
+        if not is_files:
+            if not out_file:
+                QMessageBox.warning(self, "提示", "请指定输出工作簿路径")
+                return None
+            fname = os.path.basename(out_file)
+            if not fname or has_illegal_filename_chars(fname) or fname.endswith((" ", ".")):
+                QMessageBox.warning(self, "提示", "输出工作簿文件名不合法（包含非法字符或以空格/点结尾）")
+                return None
+            stem = fname[:-5] if fname.lower().endswith(".xlsx") else fname
+            if not stem.strip() or is_reserved_filename(stem):
+                QMessageBox.warning(self, "提示", "输出工作簿名称为空或命中 Windows 保留名")
+                return None
 
         return SplitOptions(
             source_path=source,
             sheet_name=self.sheet_combo.currentText(),
             header_row=self.header_spin.value(),
-            split_column=self.column_combo.currentText(),
+            split_column=split_col,
             mode=MODE_FILES if is_files else MODE_SHEETS,
             keep_style=self.keep_style_check.isChecked(),
-            output_dir=self.dir_edit.text().strip(),
-            output_path=self.file_edit.text().strip(),
+            output_dir=out_dir,
+            output_path=out_file,
+            empty_label=self.empty_label_edit.text().strip() or EMPTY_KEY_LABEL,
+            formula_policy=str(self.formula_combo.currentData() or FORMULA_EVALUATE_OR_BLOCK),
         )
 
     def _on_run(self) -> None:
@@ -424,9 +637,12 @@ class SplitTab(QWidget):
             self.header_spin,
             self.column_combo,
             self.btn_rescan,
+            self.btn_detect_header,
             self.radio_files,
             self.radio_sheets,
             self.keep_style_check,
+            self.empty_label_edit,
+            self.formula_combo,
             self.dir_edit,
             self.btn_browse_dir,
             self.file_edit,
@@ -436,7 +652,9 @@ class SplitTab(QWidget):
             widget.setEnabled(not busy)
         self.btn_open_result.setEnabled(not busy and bool(self._last_output))
         if not busy:
-            self.sheet_combo.setEnabled(self.sheet_combo.count() > 0)
+            has_sheets = self.sheet_combo.count() > 0
+            self.sheet_combo.setEnabled(has_sheets)
             self.column_combo.setEnabled(self.column_combo.count() > 0)
-            self.btn_rescan.setEnabled(self.sheet_combo.count() > 0)
+            self.btn_rescan.setEnabled(has_sheets)
+            self.btn_detect_header.setEnabled(has_sheets)
             self._sync_mode()

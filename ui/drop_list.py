@@ -14,17 +14,26 @@ from __future__ import annotations
 from typing import List, Optional
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent, QPainter, QPalette, QPen
+from PySide6.QtGui import (
+    QDragEnterEvent,
+    QDragMoveEvent,
+    QDropEvent,
+    QKeySequence,
+    QPainter,
+    QPalette,
+    QPen,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QFileDialog,
     QHBoxLayout,
     QLineEdit,
     QListWidget,
-    QPushButton,
     QWidget,
 )
 
+from .motion import MaterialButton
 from .settings import remember_input_directory, user_settings
 
 #: 文件对话框使用的 Excel 过滤器（与 core.common.EXCEL_EXTS 保持一致）
@@ -45,13 +54,38 @@ def _extract_local_paths(event) -> List[str]:
     return paths
 
 
-class DropListWidget(QListWidget):
-    """可拖入文件/文件夹的列表控件。
+def extract_clipboard_paths() -> List[str]:
+    """从系统剪贴板提取本地文件或文件夹路径（支持文件复制与路径文本）。"""
+    import os
 
-    :ivar pathsDropped: 拖入的**原始路径**（可能是文件夹），由外部决定如何展开
+    cb = QApplication.clipboard()
+    if cb is None:
+        return []
+    mime = cb.mimeData()
+    if mime is None:
+        return []
+    if mime.hasUrls():
+        urls = [u.toLocalFile() for u in mime.urls() if u.isLocalFile() and u.toLocalFile()]
+        if urls:
+            return urls
+    if mime.hasText():
+        found: List[str] = []
+        for raw_line in mime.text().splitlines():
+            cand = raw_line.strip().strip('"').strip("'")
+            if cand and os.path.exists(cand):
+                found.append(cand)
+        return found
+    return []
+
+
+class DropListWidget(QListWidget):
+    """可拖入文件/文件夹的列表控件（支持 Delete 删除与 Ctrl+V 粘贴路径）。
+
+    :ivar pathsDropped: 拖入或粘贴的**原始路径**（可能是文件夹），由外部决定如何展开
     """
 
     pathsDropped = Signal(list)
+    deleteRequested = Signal()
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -61,13 +95,26 @@ class DropListWidget(QListWidget):
         self.setDefaultDropAction(Qt.CopyAction)
         self.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.setAlternatingRowColors(False)
-        self.setMinimumHeight(150)
-        self._hint_text = "把 Excel 文件或整个文件夹拖到这里"
+        self.setMinimumHeight(140)
+        self._hint_text = "把 Excel 文件或整个文件夹拖到这里（支持 Ctrl+V 粘贴路径）"
 
     # ------------------------------------------------------------------
     def set_hint_text(self, text: str) -> None:
         self._hint_text = text
         self.viewport().update()
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.key() in (Qt.Key_Delete, Qt.Key_Backspace):
+            self.deleteRequested.emit()
+            event.accept()
+            return
+        if event.matches(QKeySequence.Paste):
+            paths = extract_clipboard_paths()
+            if paths:
+                self.pathsDropped.emit(paths)
+                event.accept()
+                return
+        super().keyPressEvent(event)
 
     # ------------------------------------------------------------------
     # 拖拽事件
@@ -142,9 +189,10 @@ class SingleFilePicker(QWidget):
 
         self.line_edit = QLineEdit(self)
         self.line_edit.setReadOnly(True)
-        self.line_edit.setPlaceholderText("拖入或浏览选择一个 Excel 文件")
+        self.line_edit.setPlaceholderText("拖入或浏览选择一个 Excel 文件（支持 Ctrl+V 粘贴）")
 
-        self.browse_button = QPushButton("浏览…", self)
+        self.browse_button = MaterialButton("浏览…", self)
+        self.browse_button.setObjectName("TonalButton")
         self.browse_button.clicked.connect(self._on_browse)
 
         layout = QHBoxLayout(self)
@@ -209,8 +257,10 @@ class SingleFilePicker(QWidget):
             event.ignore()
             return
         event.acceptProposedAction()
+        self.receive_paths(paths)
 
-        # 拖入文件夹时，取其中第一个 Excel 文件
+    def receive_paths(self, paths: List[str]) -> None:
+        # 拖入或粘贴文件夹时，取其中第一个 Excel 文件
         from core.common import collect_files
 
         files = collect_files(paths, recursive=True, excel_only=True)
