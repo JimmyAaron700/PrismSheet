@@ -16,7 +16,7 @@
 7. [异常兜底与"绝不覆盖源文件"](#7-异常兜底与绝不覆盖源文件)
 8. [批量重命名的冲突判定](#8-批量重命名的冲突判定)
 9. [界面主题](#9-界面主题)
-10. [PyInstaller 打包为单文件 exe](#10-pyinstaller-打包为单文件-exe)
+10. [PyInstaller 打包为 onedir 目录版](#10-pyinstaller-打包为-onedir-目录版)
 11. [运行与自测](#11-运行与自测)
 12. [已知边界与后续演进](#12-已知边界与后续演进)
 
@@ -72,7 +72,7 @@ PrismSheet/
 │   ├── test_formula_and_validation.py  # 公式求值/拦截、非法输入清洗、全部工作表合并与安全撤销回归（10 个用例）
 │   └── test_ui_smoke.py         # UI 冒烟测试（297 项断言，含 Bento 重排、遮挡、M3 动效、Material 控件与完整业务流程）
 ├── build/                       # PyInstaller 分析缓存与中间文件（自动生成）
-├── dist/                        # 打包产物 PrismSheet.exe
+├── dist/                        # onedir 打包产物目录（PrismSheet/PrismSheet.exe 及运行依赖）
 └── docs/
     └── TECHNICAL_DESIGN.md      # 本文档
 ```
@@ -627,7 +627,7 @@ UI 测试会显式加载 `C:/Windows/Fonts/msyh.ttc` 后再测量和截图。正
 
 ---
 
-## 10. PyInstaller 打包为单文件 exe
+## 10. PyInstaller 打包为 onedir 目录版
 
 ### 10.1 一键打包
 
@@ -642,13 +642,15 @@ powershell -File .\build.ps1
 
 | 参数 | 作用 |
 | --- | --- |
-| `-Clean` | 先删除 `build\` 与 `dist\` 再完整重新打包 |
+| `-Clean` | 先删除 `build\` 与 `dist\` 再完整重新打包，同时清除旧的单文件产物 |
 | `-Console` | 保留控制台窗口，便于看到启动报错 |
 | `-SkipInstall` | 跳过依赖安装 |
 | `-SmokeTest` | 打包后以无界面模式启动 exe 6 秒，确认不会启动即崩溃 |
 
 脚本会自动完成：检查 / 创建 `.venv` → 安装 `requirements.txt` 与 `requirements-dev.txt` →
-生成图标 → 调用根目录 `PrismSheet.spec` → 输出 `dist\PrismSheet.exe` 并报告精确字节数。
+生成图标 → 调用根目录 `PrismSheet.spec` → 输出 `dist\PrismSheet\PrismSheet.exe` 并报告精确字节数。
+`EXE` 使用 `exclude_binaries=True`，再由 `COLLECT` 将启动器、Python 运行库、Qt 插件、业务依赖和图标收集到同一目录。
+分发时必须保留整个 `dist\PrismSheet\` 目录，不能只复制其中的 exe；目录版无需在启动时自解压组件。
 
 ### 10.2 隐式导入与瘦身处理
 
@@ -658,6 +660,7 @@ powershell -File .\build.ps1
 | 显式声明惰性依赖 | `--hidden-import xlrd / pandas / openpyxl.cell._writer` | 只在用到时才 import，静态分析看不到 |
 | Qt 插件 | PyInstaller 自带的 PySide6 hook 自动收集 | 平台插件 `qwindows.dll` 等 |
 | 排除无关模块 | spec 的 `excludes` + Qt 二进制过滤：WebEngine/QML/Quick/3D、tkinter、matplotlib、scipy、pytest 等 | 同时移除 Python 模块和 PySide6 hook 额外收集的 DLL，避免排除配置形同虚设 |
+| 目录收集 | `EXE(exclude_binaries=True)` + `COLLECT` | 生成完整 onedir 程序目录，避免单文件自解压的启动与临时目录开销 |
 | 压缩与控制台 | `upx=False`、`console=False`（调试可设 `PRISMSHEET_CONSOLE=1`） | 降低误报/兼容性问题，正常启动无黑色控制台 |
 
 ### 10.3 常见排错要点
@@ -667,14 +670,14 @@ powershell -File .\build.ps1
 | 提示"running scripts is disabled" | 系统 PowerShell 执行策略禁止脚本 | 不绕过策略；按 10.1 节直接调用 `.venv` 中的 PyInstaller 与 spec |
 | `Icon input file ... not found` | PyInstaller 把**相对路径**的 `--icon` 按 `--specpath` 解析 | 传绝对路径（`build.ps1` 已处理） |
 | `No module named 'openpyxl.cell._writer'` | openpyxl 动态导入未被静态分析发现 | `--collect-submodules openpyxl`（脚本已含） |
-| 缺少 Qt 平台插件 | 平台插件未被收集 | 检查是否误删了 PySide6 的 hook；用 `-Console` 查看报错 |
+| 缺少 Qt 平台插件或 DLL | 只复制了 exe，或依赖目录不完整 | 重新复制整个 `PrismSheet` 目录；用 `-Console` 查看报错 |
 | 打开 exe 一闪而过 | 启动阶段异常无处输出 | 查看 `%TEMP%\PrismSheet\crash.log`；或用 `-Console` 重新打包 |
 | 打包时报文件被占用 | 上一个 `PrismSheet.exe` 仍在运行 | 关闭后重试，或使用 `-Clean` |
-| 杀毒软件误报 / 首次启动慢 | 单文件模式需解压到临时目录 | 对 exe 加白名单 |
+| 杀毒软件误报 | 未签名或新发布的程序可能触发安全提示 | 从可信来源构建或获取，按单位安全策略提交复核，不要关闭实时防护 |
 
 ### 10.4 打包后的自检清单
 
-1. 双击 `dist\PrismSheet.exe` 能正常打开三个页签；
+1. 双击 `dist\PrismSheet\PrismSheet.exe` 能正常打开三个页签；
 2. 拖入文件夹能扫描出文件；
 3. 勾选「保留原表样式」跑一次合并，确认样式没丢；
 4. 拆分一次含空值的列，确认出现 `未分类`；
@@ -761,7 +764,7 @@ $env:PRISMSHEET_TEST_TMP = "$PWD\build\test_tmp"
 * 界面：两种主题 × 两种窗口尺寸逐页检查步骤徽章基线对齐、卡片投影留白、横向裁切、重叠、子控件越界和标题按钮可见性；
   Material 下拉/微调箭头与复选/单选指示器通过像素级绘制断言，预览表宽度随视口更新，
   历史日志在主题切换后保持正确对比度，离屏截图显式加载中文字体并完成目视核验。
-* 打包：`dist\PrismSheet.exe` 可正常启动并持续运行。
+* 打包：`dist\PrismSheet\PrismSheet.exe` 可正常启动并持续运行，完整 onedir 目录包含全部运行依赖。
 
 ---
 

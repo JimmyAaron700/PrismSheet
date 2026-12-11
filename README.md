@@ -23,7 +23,7 @@ PrismSheet 是一款 Windows 本地 Excel 批处理工具，基于 PySide6、pan
 
 ## 直接使用 exe
 
-打包产物位于 `dist/PrismSheet.exe`，双击即可运行，无需安装 Python。单文件程序首次启动时需要解压运行组件，等待数秒属于正常现象。
+打包产物位于 `dist/PrismSheet/PrismSheet.exe`，双击即可运行，无需安装 Python。发布或复制时请保留整个 `PrismSheet` 文件夹，不能只复制其中的 exe，否则会缺少运行依赖。目录版无需在启动时自解压组件，适合作为正式分发形式。
 
 ## 从源码运行
 
@@ -59,7 +59,7 @@ powershell -File .\build.ps1
 .\.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean PrismSheet.spec
 ```
 
-`PrismSheet.spec` 使用绝对源码/图标路径，显式声明 pandas、openpyxl、xlrd 隐式依赖，排除 WebEngine、QML/Quick、Qt3D、tkinter、matplotlib、scipy、pytest 等无关模块，同时过滤 PySide6 hook 额外收集的对应 DLL，并关闭 UPX。默认 `console=False`，不会弹出黑色控制台窗口；图标 `assets/icon.ico` 会嵌入 exe。旧 `assets/PrismSheet.ico` 保留但不参与新构建。
+`PrismSheet.spec` 使用绝对源码/图标路径，显式声明 pandas、openpyxl、xlrd 隐式依赖，排除 WebEngine、QML/Quick、Qt3D、tkinter、matplotlib、scipy、pytest 等无关模块，同时过滤 PySide6 hook 额外收集的对应 DLL，并关闭 UPX。`EXE` 设置 `exclude_binaries=True`，再由 `COLLECT` 生成完整 onedir 目录。默认 `console=False`，不会弹出黑色控制台窗口；图标 `assets/icon.ico` 会嵌入 exe 并随目录发布。旧 `assets/PrismSheet.ico` 保留但不参与新构建。
 
 调试启动错误可设置 `$env:PRISMSHEET_CONSOLE = "1"` 后重新执行上述 PyInstaller 命令。无控制台版本的未处理异常记录于 `%TEMP%\PrismSheet\crash.log`。
 
@@ -89,7 +89,7 @@ powershell -File .\build.ps1
 
 ### Defender / 杀毒软件误报
 
-PyInstaller 单文件 exe 会在临时目录解压引导组件，未签名或新发布的程序可能触发 SmartScreen/Defender 提示，也可能首次启动较慢。这不一定代表文件有问题：
+PyInstaller 目录版无需在启动时自解压组件，但未签名或新发布的程序仍可能触发 SmartScreen/Defender 提示。这不一定代表文件有问题：
 
 1. 只运行自己从可信源码构建或可信渠道获取的 exe，并核对构建产物。
 2. 将被拦截的文件和检测结果提交给安全软件厂商复核，或更新病毒库后重试。
