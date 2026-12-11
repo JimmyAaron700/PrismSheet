@@ -1,4 +1,4 @@
-# PrismSheet 一键打包：单文件、无控制台、嵌入 assets\icon.ico。
+# PrismSheet 一键打包：onedir 目录版、无控制台、嵌入 assets\icon.ico。
 # 用法（在系统执行策略允许运行本地脚本时）：
 #   powershell -File .\build.ps1
 #   powershell -File .\build.ps1 -Clean -SmokeTest
@@ -23,7 +23,8 @@ $VenvDir = Join-Path $Root ".venv"
 $Python = Join-Path $VenvDir "Scripts\python.exe"
 $BuildDir = Join-Path $Root "build"
 $DistDir = Join-Path $Root "dist"
-$Exe = Join-Path $DistDir "PrismSheet.exe"
+$AppDir = Join-Path $DistDir "PrismSheet"
+$Exe = Join-Path $AppDir "PrismSheet.exe"
 $Spec = Join-Path $Root "PrismSheet.spec"
 $IconScript = Join-Path $Root "scripts\make_icon.py"
 $Icon = Join-Path $Root "assets\icon.ico"

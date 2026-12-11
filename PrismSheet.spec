@@ -4,7 +4,7 @@
 直接构建（无需执行 PowerShell 脚本）：
     .venv\\Scripts\\python.exe -m PyInstaller --noconfirm --clean PrismSheet.spec
 
-默认生成无控制台的单文件 exe；设置 PRISMSHEET_CONSOLE=1 可保留控制台用于排错。
+默认在 dist/PrismSheet/ 生成无控制台的目录版程序；设置 PRISMSHEET_CONSOLE=1 可保留控制台用于排错。
 """
 
 import os
@@ -110,9 +110,8 @@ pyz = PYZ(a.pure)
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.datas,
     [],
+    exclude_binaries=True,
     name="PrismSheet",
     debug=False,
     bootloader_ignore_signals=False,
@@ -127,4 +126,14 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon=[str(ICON)],
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    name="PrismSheet",
 )
