@@ -107,6 +107,8 @@ PyInstaller 目录版无需在启动时自解压组件，但未签名或新发�
 
 ## 开发与验证
 
+界面保留合并、拆分、重命名三个入口。页面共用 [WorkspacePage](ui/page.py)，导航、数字快捷键和关于说明由 [页面清单](ui/catalog.py) 统一管理。新增页面的接入方法与布局约束见[技术设计第 9.1 节](docs/TECHNICAL_DESIGN.md)。UI 测试会临时扩展至 15 页验证窄窗口布局，并检查关闭窗口后是否仍有回调访问已销毁的控件。
+
 ```powershell
 .\.venv\Scripts\python.exe tests\test_core.py
 .\.venv\Scripts\python.exe tests\test_edge_cases.py

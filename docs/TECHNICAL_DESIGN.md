@@ -57,6 +57,8 @@ PrismSheet/
 │   ├── theme.py                 # 语义设计令牌 + M3 浅色/深色 Bento QSS + MaterialStyle 选择控件/箭头 + 资源路径
 │   ├── settings.py              # QSettings 用户偏好与最近输入目录
 │   ├── drop_list.py             # DropListWidget / SingleFilePicker + 拖拽高亮 + Ctrl+V 剪贴板路径提取
+│   ├── catalog.py               # 页面注册清单、固定快捷键与配置检查
+│   ├── page.py                  # 工作区页面基类、卡片容器与扫描任务管理
 │   ├── widgets.py               # BentoCard / BentoGrid / 响应式滚动区 + 文件输入（排序/移序/过滤）与可折叠导出日志组件
 │   ├── merge_tab.py             # 模块一页面（含自动识别表头、全部 Sheet 合并、快捷命名筹码、公式校验）
 │   ├── split_tab.py             # 模块二页面（含 Sheet/列联动、模糊搜索列、自动识别表头、实时分组预览）
@@ -149,7 +151,7 @@ sequenceDiagram
     U->>T: 拖入文件夹 / 点击「开始合并」
     T->>T: 收集参数 → MergeOptions
     T->>R: start(worker, on_success, on_failed)
-    R->>R: busyChanged(True) → 三个页签 set_busy(True)
+    R->>R: busyChanged(True) → 各注册页 set_busy(True)
     R->>W: QThread.start()
     Note over W: 子线程开始
     W->>C: merge_files(options, reporter)
@@ -457,17 +459,16 @@ core 在循环里调用 `reporter.check_cancel()` 抛 `TaskCancelled` →
 4. **只在确认结束后销毁 QThread**。`TaskRunner` 保留最近 8 个已结束线程，
    淘汰时若线程尚未完全退出，则保持引用并等 `finished` 后再 `deleteLater`，
    杜绝 `QThread: Destroyed while thread is still running`。
-5. **关闭窗口前等待所有线程**。`MainWindow.closeEvent()` 依次处理：
-   主任务（先征得用户同意，再取消并等待最多 5 秒）→ 拆分页的扫描线程（等待最多 3 秒）。
-   修复前，"拖入文件后立刻关窗"会让进程以异常退出码（127）结束；
-   修复后退出码为 0。
+5. **关闭窗口前等待所有线程**。主任务运行时先询问是否取消，随后等待主任务和每个注册页面的扫描线程退出。主任务和扫描任务分别使用 5 秒和 3 秒的单线程等待上限，超时则保留窗口。
+   线程结束后，Qt 仍可能有日志或结果信号排队。关闭时 `release_finished()` 将已退出的任务标记为完成并解除回调，迟到的信号不会再访问页面控件。
 6. **启动失败也要回滚**。`TaskRunner.start()` 接线或 `start()` 抛异常时，
    立即把任务移出队列并恢复界面，不会卡在忙碌态。
 7. **界面回调抛异常不会卡死**。`_invoke` 捕获回调异常并写入日志，随后照常收尾。
-8. **扫描任务不干扰主任务**。拆分页的扫描使用独立的 `TaskRunner(manages_progress=False)`：
+8. **扫描任务不干扰主任务**。需要扫描的页面按需创建独立的 `TaskRunner(manages_progress=False)`：
    不驱动进度条、不发忙碌信号，结束时不会把正在运行的主任务进度条重置为"就绪"；
    主任务执行期间，迟到的扫描回调只更新数据，不恢复控件。
-9. **测试里等待线程用 `time.sleep` + `processEvents`**，不要调用 `QThread.msleep()`。
+9. **异步结果按请求顺序校验**。切换或清空文件后，旧的工作表和表头探测结果失效。自动识别成功会使旧表头行的列扫描失效，手动修改表头也会使之前的探测失效。UI 回归测试会主动投递过期结果，并通过 `sys.excepthook` 捕获 Qt 槽的未处理异常。
+10. **测试里等待线程用 `time.sleep` + `processEvents`**，不要调用 `QThread.msleep()`。
 
 ### 6.7 忙碌态与按钮禁用
 
@@ -481,7 +482,7 @@ stateDiagram-v2
     忙碌 --> 空闲: finished 后 800ms 兜底
 ```
 
-`MainWindow._on_busy_changed(busy)` 统一调用三个页签的 `set_busy(busy)`，
+`MainWindow._on_busy_changed(busy)` 统一调用已注册页面的 `set_busy(busy)`，
 禁用全部输入控件与「开始」按钮，同时启用日志面板的「取消任务」。
 
 ---
@@ -580,6 +581,15 @@ apply_theme(app, "constructivist")     # Material 3 深色 Bento（兼容别名 
 ```
 
 ### 9.1 复用组件与动效规范
+
+#### 接入工作区页面
+
+1. 在 `ui/` 中实现 `WorkspacePage` 子类，调用 `super().__init__(runner, parent)`。使用 `self.bento_grid.add_card()` 安排卡片，再调用一次 `self._mount_grid()`。位置从 0 开始，12 列网格会检查跨行重叠和越界，测高与重排使用同一套规则。
+2. 按需实现 `receive_paths()`、`save_settings()` 和 `set_busy()`。主任务使用 `self.runner`，后台探测使用独立的 `self.scan_runner`。有防抖定时器时在 `shutdown_scans()` 先停计时，再返回父类的关闭结果。
+3. 在 `ui/catalog.py` 导入页面并向 `PAGES` 添加 `PageSpec`。标识唯一，清单顺序决定导航顺序。可选的 1 至 9 数字快捷键绑定页面实例，重排时无需改键。主窗口自动生成导航、快捷键提示及关于说明，并分发粘贴、忙碌状态、配置保存和退出检查。
+4. 导航超宽时只有标签行可水平滚动，当前标签自动进入可视区域。正式清单仍仅有合并、拆分和重命名。测试额外注入 12 个临时页面，验证 15 页下的导航、粘贴、忙碌状态与退出流程。
+
+#### 公共组件
 
 | 组件 | 职责 |
 | --- | --- |
@@ -728,7 +738,7 @@ python -m venv .venv
 # 公式求值/拦截与非法输入防护：10 个用例，覆盖未缓存公式、错误码拦截、文本防注入、控制字符、NA保留、全部Sheet合并与撤销
 .venv\Scripts\python.exe tests\test_formula_and_validation.py
 
-# UI 冒烟：299 项断言（无头模式，含中文字形、Material 控件、M3 动效、Bento 重排、遮挡检查与完整业务流程）
+# UI 冒烟：316 项断言（无头模式，含中文字形、Material 控件、M3 动效、Bento 重排、遮挡检查与完整业务流程）
 .venv\Scripts\python.exe tests\test_ui_smoke.py
 
 # 生成演示样本
