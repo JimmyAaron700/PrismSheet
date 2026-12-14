@@ -9,6 +9,7 @@ from core.common import EMPTY_KEY_LABEL, Reporter, normalize_header, read_header
 from core.excel_guard import (
     FORMULA_EVALUATE_OR_BLOCK,
     SplitColumnPreview,
+    SplitCache,
     detect_header_row,
     inspect_split_column,
 )
@@ -87,6 +88,7 @@ class SplitPreviewWorker(BaseWorker):
         split_column: str,
         empty_label: str = EMPTY_KEY_LABEL,
         formula_policy: str = FORMULA_EVALUATE_OR_BLOCK,
+        cache: Optional[SplitCache] = None,
         parent: Optional[object] = None,
     ) -> None:
         super().__init__(parent)
@@ -96,6 +98,7 @@ class SplitPreviewWorker(BaseWorker):
         self.split_column = split_column
         self.empty_label = empty_label
         self.formula_policy = formula_policy
+        self.cache = cache
 
     def work(self, reporter: Reporter) -> SplitColumnPreview:
         return inspect_split_column(
@@ -105,6 +108,7 @@ class SplitPreviewWorker(BaseWorker):
             self.split_column,
             empty_label=self.empty_label,
             formula_policy=self.formula_policy,
+            cache=self.cache,
         )
 
 

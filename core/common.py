@@ -776,6 +776,71 @@ def read_dataframe(
         return downcast_integral_floats(df)
 
 
+@contextlib.contextmanager
+def stream_workbook(path, reporter: Reporter):
+    """写入调用方的临时目标，异常时也清理 openpyxl 的内部 XML 文件。"""
+    wb = openpyxl.Workbook(write_only=True)
+    try:
+        yield wb
+        reporter.check_cancel()
+        wb.save(path)
+        reporter.check_cancel()
+    finally:
+        for ws in wb.worksheets:
+            if not ws.closed:
+                with contextlib.suppress(Exception):
+                    ws.close()
+            # openpyxl 3.1 的 Workbook.close 不清理中断时的逐表临时文件。
+            writer = getattr(ws, "_writer", None)
+            if writer is not None and os.path.isfile(writer.out):
+                with contextlib.suppress(OSError, ValueError):
+                    writer.cleanup()
+        wb.close()
+
+
+def stream_frames(wb, sheet_name, columns, frames, reporter: Reporter):
+    """沿统一表头逐行写出，避免 concat、整表复制及驻留所有输出单元格。"""
+    from .excel_guard import sanitize_cell_value
+    from openpyxl.cell import WriteOnlyCell
+
+    if len(columns) > 16384:
+        raise PrismSheetError("输出列数超过 Excel 上限 16384")
+    ws = wb.create_sheet(sheet_name)
+    cleaned = 0
+
+    def convert(value):
+        nonlocal cleaned
+        if isinstance(value, (str, float)):
+            value, reason = sanitize_cell_value(value)
+            if reason:
+                cleaned += 1
+        if isinstance(value, str):
+            if value.startswith(("=", "#")):
+                cell = WriteOnlyCell(ws, value=value)
+                cell.data_type = "s"
+                return cell
+            return value
+        return None if pd.isna(value) else value
+
+    ws.append([convert(name) for name in columns])
+    count = 0
+    for df in frames:
+        positions = df.columns.get_indexer(columns)
+        aligned = list(df.columns) == columns
+        for row in df.itertuples(index=False, name=None):
+            if count % 512 == 0:
+                reporter.check_cancel()
+            count += 1
+            if count >= 1048576:
+                raise PrismSheetError("含表头的输出行数超过 Excel 上限 1048576")
+            values = [convert(v) for v in row]
+            ws.append(values if aligned else [values[i] if i >= 0 else None for i in positions])
+    ws.close()
+    if cleaned:
+        reporter.warn(f"已自动清理 {cleaned} 处表格非法控制字符、超长文本或无限大数值")
+    return count
+
+
 def _protect_formula_like_strings(ws) -> None:
     """将工作表中以 ``=`` 开头的字符串强制标记为文本，防止被当作公式执行。"""
     if ws is None:

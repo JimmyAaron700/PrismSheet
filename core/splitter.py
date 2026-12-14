@@ -15,7 +15,8 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from tempfile import TemporaryDirectory
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import pandas as pd
@@ -35,16 +36,18 @@ from .common import (
     load_workbook,
     normalize_header,
     normalize_key,
-    read_dataframe,
     read_sheet_names,
     resolve_output_path,
     sanitize_filename,
     save_workbook,
-    write_dataframe_to_excel,
+    stream_frames,
+    stream_workbook,
 )
-from .excel_guard import FORMULA_EVALUATE_OR_BLOCK, inspect_and_resolve_sheet
+from .excel_guard import (
+    FORMULA_EVALUATE_OR_BLOCK, SplitCache, inherit_vertical_merges,
+    inspect_and_resolve_sheet, read_split_frame,
+)
 from .merger import XLS_STYLE_HINT
-from .sheet_scan import scan_structure
 from .style_utils import (
     copy_column_widths,
     copy_merged_ranges,
@@ -100,6 +103,7 @@ class SplitOptions:
     empty_label: str = EMPTY_KEY_LABEL
     allow_overwrite: bool = False
     formula_policy: str = FORMULA_EVALUATE_OR_BLOCK
+    cache: Optional[SplitCache] = None
 
 
 @dataclass
@@ -160,7 +164,9 @@ def split_file(options: SplitOptions, reporter: Optional[Reporter] = None) -> Sp
     sheet_names = read_sheet_names(source)
     if not sheet_names:
         raise ExcelFileError("工作簿中没有任何工作表")
-    sheet_name = options.sheet_name if options.sheet_name in sheet_names else sheet_names[0]
+    if options.sheet_name and options.sheet_name not in sheet_names:
+        raise ExcelFileError(f"未找到工作表「{options.sheet_name}」，请重新选择")
+    sheet_name = options.sheet_name or sheet_names[0]
 
     reporter.info(
         "拆分依据：{} / Sheet「{}」/ 列「{}」/ 表头行 {} / 引擎：{}".format(
@@ -172,11 +178,31 @@ def split_file(options: SplitOptions, reporter: Optional[Reporter] = None) -> Sp
         )
     )
 
-    result = (
-        _split_fidelity(options, source, sheet_name, reporter)
-        if keep_style
-        else _split_fast(options, source, sheet_name, reporter)
-    )
+    engine = _split_fidelity if keep_style else _split_fast
+    if options.mode == MODE_FILES:
+        # 先在同卷临时目录生成全部分组，取消或写入失败不会留下前几组结果。
+        with io_guard(options.output_dir), TemporaryDirectory(
+            dir=options.output_dir, prefix=".prism_"
+        ) as stage:
+            result = engine(replace(options, output_dir=stage), source, sheet_name, reporter)
+            reporter.check_cancel()
+            staged, result.outputs = result.outputs, []
+            try:
+                for key, tmp in zip(result.rows_by_group, staged, strict=True):
+                    path = os.path.join(options.output_dir, _group_filename(key, options.output_dir))
+                    target = _resolve_split_target(
+                        path, [source], options.allow_overwrite, reporter, key, result.outputs
+                    )
+                    if options.allow_overwrite:
+                        os.replace(tmp, target)
+                    else:
+                        os.rename(tmp, target)
+                    result.outputs.append(target)
+            except Exception:
+                reporter.error(f"发布拆分结果失败，已有 {len(result.outputs)} 个文件写入 {options.output_dir}")
+                raise
+    else:
+        result = engine(options, source, sheet_name, reporter)
     result.mode = options.mode
     result.degraded = degraded
     reporter.success(f"共输出 {len(result.outputs)} 个文件/Sheet")
@@ -199,7 +225,7 @@ def _resolve_split_target(
     # 即使允许覆盖任务前的旧文件，也不能让本次后写出的分组覆盖先写出的分组。
     target = resolve_output_path(
         path,
-        protected=[*protected, *written],
+        protected=[*protected, *written] if allow_overwrite else protected,
         allow_overwrite=allow_overwrite,
     )
     if os.path.basename(target) != filename:
@@ -214,85 +240,10 @@ def _resolve_split_target(
 # --------------------------------------------------------------------------
 # 极速引擎（pandas）
 # --------------------------------------------------------------------------
-def _inherit_vertical_merges_fast(
-    path: str,
-    sheet_name: str,
-    header_row: int,
-    df: pd.DataFrame,
-    column: str,
-    reporter: Reporter,
-    empty_label: str = EMPTY_KEY_LABEL,
-) -> Tuple[pd.DataFrame, int]:
-    """极速引擎：拆分列存在空值时，让纵向合并单元格覆盖的行继承左上角的值。
-
-    pandas 会把合并区域里"非左上角"的单元格读成空值，这些行若不处理会被错误地
-    归入「未分类」。这里用 :mod:`core.sheet_scan` 做一次轻量结构扫描：
-
-    * 只有拆分列**确实存在空值**时才扫描（否则合并不可能影响分组）；
-    * DataFrame 行与工作表行必须能严格对齐（行数一致），对不上就保持原样并告警，
-      **绝不靠猜测改写数据**。
-    """
-    keys = df[column].map(lambda v: normalize_key(v, empty_label))
-    blank_mask = keys == empty_label
-    if not bool(blank_mask.any()):
-        return df, 0
-
-    col_pos = df.columns.get_loc(column)
-    if not isinstance(col_pos, (int,)):  # 列名重复等异常情况
-        return df, 0
-
-    try:
-        structure = scan_structure(path, sheet_name)
-    except Exception:  # noqa: BLE001 — 结构扫描只是增强手段，失败时退回"空值归入未分类"
-        reporter.warn("无法读取合并单元格信息，拆分列中的空值将归入「未分类」")
-        return df, 0
-
-    vertical = structure.vertical_merges_in(col_pos + 1)
-    if not vertical:
-        return df, 0
-
-    # pandas 会保留表头之后、首条非空数据之前的整行空值，因此行号必须始终
-    # 从 header_row + 1 对齐，而不能从首个非空行对齐。后者遇到前置空行时
-    # 会误判为无法对齐，导致整批纵向合并键都不再继承。
-    first = header_row + 1
-    last = structure.last_nonblank_row
-    if last < first or last - first + 1 != len(df):
-        reporter.warn(
-            "检测到拆分列存在纵向合并单元格，但无法与数据行安全对齐；相关空值仍归入「未分类」"
-        )
-        return df, 0
-
-    result = df.copy()
-    filled = 0
-    for top, bottom, _min_col, _max_col in vertical:
-        if top <= header_row:
-            continue  # 合并区域起始于标题/表头，不属于数据区
-        top_idx = top - first
-        if top_idx < 0 or top_idx >= len(df) or blank_mask.iloc[top_idx]:
-            continue  # 左上角本身为空，或不在数据区
-        for row in range(top + 1, bottom + 1):
-            idx = row - first
-            if 0 <= idx < len(df) and bool(blank_mask.iloc[idx]):
-                result.iat[idx, col_pos] = df.iat[top_idx, col_pos]
-                blank_mask.iloc[idx] = False
-                filled += 1
-
-    if filled:
-        reporter.info(f"拆分列存在纵向合并单元格：已为 {filled} 行继承合并区域的值")
-    return result, filled
-
-
 def _group_frames(df: pd.DataFrame, column: str, empty_label: str):
-    """按列值分组，返回 ``[(键, 子表)]``，键按字典序排列。"""
-    if column not in df.columns:
-        raise PrismSheetError(
-            f"未找到拆分依据列「{column}」，可选列：{'、'.join(map(str, df.columns))}"
-        )
+    """按需取出每个分组，避免一次创建所有子表副本。"""
     keys = df[column].map(lambda v: normalize_key(v, empty_label))
-    grouped = []
-    for key, sub in df.groupby(keys, sort=True):
-        grouped.append((key, sub.reset_index(drop=True)))
-    return grouped
+    return df.groupby(keys, sort=True)
 
 
 def _ensure_column(df: pd.DataFrame, column: str) -> None:
@@ -306,21 +257,20 @@ def _ensure_column(df: pd.DataFrame, column: str) -> None:
 def _split_fast(
     options: SplitOptions, source: str, sheet_name: str, reporter: Reporter
 ) -> SplitResult:
-    audit = inspect_and_resolve_sheet(
-        source, sheet_name, policy=options.formula_policy, reporter=reporter
+    _, df = read_split_frame(
+        source, sheet_name, options.header_row, options.formula_policy, reporter, options.cache
     )
-    df = read_dataframe(
-        source, sheet_name, options.header_row, overrides=audit.overrides
-    )
+    reporter.check_cancel()
     reporter.info(f"读取完成：{len(df)} 行 × {len(df.columns)} 列")
 
     _ensure_column(df, options.split_column)
-    df, inherited = _inherit_vertical_merges_fast(
-        source, sheet_name, options.header_row, df, options.split_column, reporter, options.empty_label
+    df, inherited = inherit_vertical_merges(
+        source, sheet_name, options.header_row, df, options.split_column, reporter,
+        options.empty_label, options.cache
     )
 
     groups = _group_frames(df, options.split_column, options.empty_label)
-    total = len(groups)
+    total = groups.ngroups
     if total == 0:
         raise PrismSheetError("没有可拆分的数据行")
 
@@ -330,29 +280,16 @@ def _split_fast(
     if options.mode == MODE_FILES:
         for index, (key, sub) in enumerate(groups, start=1):
             reporter.check_cancel()
-            filename = _group_filename(key, options.output_dir)
-            target = _resolve_split_target(
-                os.path.join(options.output_dir, filename),
-                protected,
-                options.allow_overwrite,
-                reporter,
-                key,
-                written=result.outputs,
-            )
+            target = os.path.join(options.output_dir, f"{index}.xlsx")
 
             # 原子写出：单个文件失败时不会留下半截文件
             with atomic_output(target) as tmp:
-                with io_guard(target):
-                    write_dataframe_to_excel(
-                        sub,
-                        tmp,
-                        sheet_name=format_sheet_name(key),
-                        reporter=reporter,
-                    )
+                with io_guard(target), stream_workbook(tmp, reporter) as wb:
+                    stream_frames(wb, format_sheet_name(key), list(sub.columns), [sub], reporter)
 
             result.outputs.append(target)
             result.rows_by_group[key] = int(len(sub))
-            reporter.info(f"[{index}/{total}] {os.path.basename(target)} ← {len(sub)} 行")
+            reporter.info(f"[{index}/{total}] {key} ← {len(sub)} 行")
             reporter.step(index, total)
     else:
         output = str(options.output_path)
@@ -368,22 +305,15 @@ def _split_fast(
         # 原子写出：中途失败/取消时不留下"缺 Sheet 的半成品"
         with atomic_output(output) as tmp:
             with io_guard(output):
-                with pd.ExcelWriter(tmp, engine="openpyxl") as writer:
-                    try:
-                        for index, (key, sub) in enumerate(groups, start=1):
-                            reporter.check_cancel()
-                            sheet = format_sheet_name(key, used_names)
-                            used_names.append(sheet)
-                            write_dataframe_to_excel(
-                                sub, writer, sheet_name=sheet, reporter=reporter
-                            )
-                            result.rows_by_group[key] = int(len(sub))
-                            reporter.info(f"[{index}/{total}] Sheet「{sheet}」← {len(sub)} 行")
-                            reporter.step(index, total)
-                    except BaseException:
-                        if not writer.book.sheetnames:
-                            writer.book.create_sheet("Sheet")
-                        raise
+                with stream_workbook(tmp, reporter) as wb:
+                    for index, (key, sub) in enumerate(groups, start=1):
+                        reporter.check_cancel()
+                        sheet = format_sheet_name(key, used_names)
+                        used_names.append(sheet)
+                        stream_frames(wb, sheet, list(sub.columns), [sub], reporter)
+                        result.rows_by_group[key] = int(len(sub))
+                        reporter.info(f"[{index}/{total}] Sheet「{sheet}」← {len(sub)} 行")
+                        reporter.step(index, total)
 
         result.outputs.append(output)
 
@@ -481,15 +411,7 @@ def _split_fidelity(
         if options.mode == MODE_FILES:
             for index, (key, rows) in enumerate(sorted_items, start=1):
                 reporter.check_cancel()
-                filename = _group_filename(key, options.output_dir)
-                target = _resolve_split_target(
-                    os.path.join(options.output_dir, filename),
-                    protected,
-                    options.allow_overwrite,
-                    reporter,
-                    key,
-                    written=result.outputs,
-                )
+                target = os.path.join(options.output_dir, f"{index}.xlsx")
 
                 dst_wb = Workbook()
                 try:
@@ -509,7 +431,7 @@ def _split_fidelity(
 
                 result.outputs.append(target)
                 result.rows_by_group[key] = len(rows)
-                reporter.info(f"[{index}/{total}] {os.path.basename(target)} ← {len(rows)} 行")
+                reporter.info(f"[{index}/{total}] {key} ← {len(rows)} 行")
                 reporter.step(index, total)
         else:
             output = str(options.output_path)

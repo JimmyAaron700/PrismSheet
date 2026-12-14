@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
 
 from core.common import EMPTY_KEY_LABEL, has_illegal_filename_chars, is_reserved_filename
 from core.excel_guard import (
+    SplitCache,
     FORMULA_BLOCK_ALL,
     FORMULA_EVALUATE_OR_BLOCK,
     FORMULA_EVALUATE_OR_WARN,
@@ -76,6 +77,7 @@ class SplitTab(QWidget):
         self._column_scan_token = 0
         self._detect_token = 0
         self._preview_token = 0
+        self._cache = SplitCache()
         self._last_output = ""
 
         self._preview_timer = QTimer(self)
@@ -314,6 +316,7 @@ class SplitTab(QWidget):
         self.btn_rescan.setEnabled(False)
         self.btn_detect_header.setEnabled(False)
         self._column_scan_token += 1
+        self._cache = SplitCache()
         self._preview_token += 1
         self._preview_timer.stop()
 
@@ -407,6 +410,9 @@ class SplitTab(QWidget):
         self._log(f"自动识别表头：第 {row_num} 行（共 {len(columns)} 列）", "success")
 
     def _scan_columns(self) -> None:
+        self._cache = SplitCache()
+        self._preview_token += 1
+        self._preview_timer.stop()
         path = self.file_picker.file_path
         sheet = self.sheet_combo.currentText()
         if not path or not sheet:
@@ -447,6 +453,8 @@ class SplitTab(QWidget):
             self._set_preview_pill("当前表头行未检测到有效列名", "warn")
 
     def _schedule_split_preview(self, *_args) -> None:
+        self._preview_token += 1
+        self._preview_timer.stop()
         path = self.file_picker.file_path
         sheet = self.sheet_combo.currentText()
         col = self.column_combo.currentText().strip()
@@ -455,15 +463,18 @@ class SplitTab(QWidget):
         valid_cols = [self.column_combo.itemText(i) for i in range(self.column_combo.count())]
         if valid_cols and col not in valid_cols:
             return
+        self._set_preview_pill("正在统计分组…")
         self._preview_timer.start()
 
     def _run_split_preview(self) -> None:
+        if self._busy or self.scan_runner.busy:
+            self._preview_timer.start()
+            return
         path = self.file_picker.file_path
         sheet = self.sheet_combo.currentText()
         col = self.column_combo.currentText().strip()
         if not path or not sheet or not col:
             return
-        self._preview_token += 1
         token = self._preview_token
         worker = SplitPreviewWorker(
             path,
@@ -472,13 +483,19 @@ class SplitTab(QWidget):
             col,
             empty_label=self.empty_label_edit.text().strip() or EMPTY_KEY_LABEL,
             formula_policy=str(self.formula_combo.currentData() or FORMULA_EVALUATE_OR_BLOCK),
+            cache=self._cache,
         )
         self.scan_runner.start(
             worker,
             on_success=lambda res, t=token: self._on_split_preview_ready(res, t),
-            on_failed=lambda _msg, _t=token: None,
+            on_failed=lambda msg, t=token: self._on_preview_failed(msg, t),
             chain=True,
         )
+
+    def _on_preview_failed(self, message: str, token: int) -> None:
+        if token == self._preview_token:
+            self._set_preview_pill("分组预览失败，请查看日志", "warn")
+            self._log(f"分组预览失败：{message}", "warn")
 
     def _on_split_preview_ready(self, result: object, token: int) -> None:
         if token != self._preview_token or not isinstance(result, SplitColumnPreview):
@@ -587,6 +604,7 @@ class SplitTab(QWidget):
             keep_style=self.keep_style_check.isChecked(),
             output_dir=out_dir,
             output_path=out_file,
+            cache=self._cache,
             empty_label=self.empty_label_edit.text().strip() or EMPTY_KEY_LABEL,
             formula_policy=str(self.formula_combo.currentData() or FORMULA_EVALUATE_OR_BLOCK),
         )

@@ -6,14 +6,14 @@
 ============  ====================================  ==========================
 模式          极速引擎（pandas）                    保真引擎（openpyxl）
 ============  ====================================  ==========================
-A 单 Sheet    ``read_excel`` + ``concat``           逐单元格拷贝值与样式
-B 多 Sheet    逐表 ``to_excel`` 到同一工作簿        整表原样拷贝到新 Sheet
+A 单 Sheet    按列并集逐行写出                      逐单元格拷贝值与样式
+B 多 Sheet    逐表流式写入同一工作簿                整表原样拷贝到新 Sheet
 ============  ====================================  ==========================
 
 保真模式下模式 A 的口径（按需求约定）：
 * 仅保留**首表**的标题区与表头行（``1..header_row``）以及列宽；
 * 后续表从 ``header_row + 1`` 开始追加数据行；
-* 列对齐按**表头名**映射，映射不到时给出警告并按列位置兜底。
+* 列对齐按**表头名**映射，新列追加、缺列留空。
 """
 
 from __future__ import annotations
@@ -42,7 +42,8 @@ from .common import (
     read_sheet_names,
     resolve_output_path,
     save_workbook,
-    write_dataframe_to_excel,
+    stream_frames,
+    stream_workbook,
 )
 from .excel_guard import (
     FORMULA_EVALUATE_OR_BLOCK,
@@ -261,24 +262,20 @@ def _merge_single_fast(
     frames, files_processed = _read_frames(options, files, reporter)
     if not frames:
         raise ExcelFileError("没有可合并的有效数据行")
-    reporter.info("正在纵向拼接…")
-    merged = pd.concat(frames, ignore_index=True, sort=False)
-
-    # 原子写出：失败/取消时不会在目标位置留下半截文件
-    with atomic_output(output) as tmp:
-        with io_guard(output):
-            write_dataframe_to_excel(
-                merged,
-                tmp,
-                sheet_name=format_sheet_name(options.output_sheet_name),
-                reporter=reporter,
-            )
+    reporter.info("正在按列名逐行写入…")
+    columns = list(dict.fromkeys(name for df in frames for name in df.columns))
+    frames.reverse()
+    with atomic_output(output) as tmp, io_guard(output), stream_workbook(tmp, reporter) as wb:
+        rows = stream_frames(
+            wb, format_sheet_name(options.output_sheet_name), columns,
+            (frames.pop() for _ in range(len(frames))), reporter,
+        )
 
     return MergeResult(
         output_path=output,
         files_processed=files_processed,
         sheets_written=1,
-        rows_written=int(len(merged)),
+        rows_written=rows,
     )
 
 
@@ -294,7 +291,7 @@ def _merge_multi_fast(
     # 原子写出：循环中途失败或被取消时，临时文件会被清理，不留下"缺 Sheet 的半成品"
     with atomic_output(output) as tmp:
         with io_guard(output):
-            with pd.ExcelWriter(tmp, engine="openpyxl") as writer:
+            with stream_workbook(tmp, reporter) as writer:
                 for index, path in enumerate(files, start=1):
                     reporter.check_cancel()
                     reporter.info(f"读取 [{index}/{total}] {os.path.basename(path)}")
@@ -306,13 +303,9 @@ def _merge_multi_fast(
                         else:
                             targets = [options.sheet_index]
                     except ExcelFormulaError:
-                        if not writer.book.sheetnames:
-                            writer.book.create_sheet("Sheet")
                         raise
                     except ExcelFileError as exc:
                         if is_xls_file(path):
-                            if not writer.book.sheetnames:
-                                writer.book.create_sheet("Sheet")
                             raise
                         read_errors.append(exc)
                         reporter.error(f"{os.path.basename(path)} 读取失败，已跳过：{exc}")
@@ -335,13 +328,9 @@ def _merge_multi_fast(
                                 overrides=audit.overrides,
                             )
                         except ExcelFormulaError:
-                            if not writer.book.sheetnames:
-                                writer.book.create_sheet("Sheet")
                             raise
                         except ExcelFileError as exc:
                             if is_xls_file(path):
-                                if not writer.book.sheetnames:
-                                    writer.book.create_sheet("Sheet")
                                 raise
                             read_errors.append(exc)
                             reporter.error(f"{os.path.basename(path)} 读取失败，已跳过：{exc}")
@@ -358,7 +347,7 @@ def _merge_multi_fast(
                         )
                         sheet_name = format_sheet_name(raw_sheet_label, used_names)
                         used_names.append(sheet_name)
-                        write_dataframe_to_excel(df, writer, sheet_name=sheet_name, reporter=reporter)
+                        stream_frames(writer, sheet_name, list(df.columns), [df], reporter)
                         rows += len(df)
                         file_had_sheet = True
                         reporter.info(f"    → Sheet「{sheet_name}」{len(df)} 行")
@@ -366,13 +355,9 @@ def _merge_multi_fast(
                         files_processed += 1
                     reporter.step(index, total)
                 if not used_names:
-                    # 让 ExcelWriter 能正常关闭；随后抛出真正的读取错误，atomic_output
-                    # 会删除这个仅用于避免二次异常的临时占位工作簿。
-                    writer.book.create_sheet("Sheet")
-            if not used_names:
-                if read_errors:
-                    raise read_errors[0]
-                raise ExcelFileError("没有可合并的有效数据行")
+                    if read_errors:
+                        raise read_errors[0]
+                    raise ExcelFileError("没有可合并的有效数据行")
 
     return MergeResult(
         output_path=output,
@@ -427,51 +412,40 @@ def _raw_header_values(ws, header_row: int, overrides: Optional[Dict[Tuple[int, 
     return raw
 
 
-def _build_col_map(
-    ws,
-    header_row: int,
-    target_index: Dict[str, int],
-    target_count: int,
-    path: str,
-    reporter: Reporter,
-    overrides: Optional[Dict[Tuple[int, int], Any]] = None,
-) -> Dict[int, int]:
-    """按表头名把源列映射到首表列；完全对不上时退回按位置对齐。"""
-    raw = _raw_header_values(ws, header_row, overrides)
-    names = normalize_header(raw)
-
-    col_map: Dict[int, int] = {}
-    unknown: List[str] = []
-    for idx, name in enumerate(names, start=1):
-        dst = target_index.get(name)
-        if dst is None:
-            unknown.append(name)
-        else:
-            col_map[idx] = dst
-
-    base = os.path.basename(path)
-    if not col_map:
-        reporter.warn(f"{base}：表头与首表完全对不上，已按列位置对齐")
-        col_map = {idx: idx for idx in range(1, min(len(names), target_count) + 1)}
-        return col_map
-
-    if unknown:
-        shown = "、".join(unknown[:8]) + ("…" if len(unknown) > 8 else "")
-        reporter.warn(f"{base}：以下列不在首表结构中，已忽略 → {shown}")
-
+def _build_col_map(ws, dst_ws, header_row, target_index, source_col, path, reporter, names):
+    """按首次出现的顺序扩展列并集，来源列沿用极速模式的位置。"""
+    base = f"{os.path.basename(path)} [{ws.title}]"
     present = set(names)
-    absent = [n for n in target_index if n not in present]
-    if absent:
-        shown = "、".join(absent[:8]) + ("…" if len(absent) > 8 else "")
-        reporter.warn(f"{base}：首表中的以下列在该文件中缺失，将留空 → {shown}")
-
+    missing = [name for name in target_index if name not in present]
+    if missing:
+        reporter.warn(f"{base}：缺失以下列，将留空 → {'、'.join(missing[:8])}")
+    added = []
+    col_map = {}
+    for idx, name in enumerate(names, 1):
+        if name not in target_index:
+            dst = len(target_index) + 1 + int(source_col is not None)
+            if dst > 16384:
+                raise PrismSheetError("合并后的列数超过 Excel 上限 16384")
+            target_index[name] = dst
+            added.append(name)
+            cell = dst_ws.cell(header_row, dst)
+            copy_cell_style(ws.cell(header_row, idx), cell)
+            cell.value = name
+            cell.data_type = "s"
+            dim = ws.column_dimensions.get(get_column_letter(idx))
+            if dim is not None:
+                dst_ws.column_dimensions[get_column_letter(dst)].width = dim.width
+        col_map[idx] = target_index[name]
+    if added:
+        reporter.warn(f"{base}：以下列不在首表结构中，已追加 → {'、'.join(added[:8])}")
     return col_map
 
 
-def _write_source_header(dst_ws, header_row: int, col: int, title: str, first_ws) -> None:
+def _write_source_header(dst_ws, header_row: int, col: int, title: str, ws) -> None:
     """写入"来源文件名"表头，并沿用左侧相邻表头单元格的样式。"""
     cell = dst_ws.cell(row=header_row, column=col, value=title)
-    ref = first_ws.cell(row=header_row, column=max(1, col - 1))
+    cell.data_type = "s"
+    ref = ws.cell(row=header_row, column=max(1, col - 1))
     copy_cell_style(ref, cell)
 
 
@@ -489,6 +463,7 @@ def _write_source_values(
     ref_col = min(col_map) if col_map else 1
     for offset in range(count):
         cell = dst_ws.cell(row=dst_start + offset, column=col, value=value)
+        cell.data_type = "s"
         ref = src_ws.cell(row=src_start + offset, column=ref_col)
         copy_cell_style(ref, cell)
         cell.number_format = "General"
@@ -543,26 +518,22 @@ def _merge_single_fidelity(
                         reporter.warn(f"{os.path.basename(path)}{sheet_tag}：完全空白或没有数据行，已跳过")
                         continue
 
+                    names = normalize_header(_raw_header_values(ws, header_row, overrides))
+                    if options.add_source_column and options.source_column_name in names:
+                        raise PrismSheetError(
+                            f"来源列名称「{options.source_column_name}」与 "
+                            f"{os.path.basename(path)} [{sheet_title}] 的现有列重名，请换一个名称"
+                        )
                     if dst_wb is None:
-                        first_ws = ws
                         dst_wb = Workbook()
                         dst_ws = dst_wb.active
                         dst_ws.title = format_sheet_name(options.output_sheet_name)
 
-                        # 目标列结构以首个有效表表头为准。
-                        raw_header = _raw_header_values(first_ws, header_row, overrides)
-                        target_headers = normalize_header(raw_header)
-                        target_index = {name: idx + 1 for idx, name in enumerate(target_headers)}
-                        target_count = len(target_headers)
-                        if options.add_source_column and options.source_column_name in target_index:
-                            raise PrismSheetError(
-                                f"来源列名称「{options.source_column_name}」与 "
-                                f"{os.path.basename(path)} 的现有列重名，请换一个名称；"
-                                "为避免生成重复表头，已停止合并"
-                            )
-
+                        target_index = {name: idx + 1 for idx, name in enumerate(names)}
+                        if len(names) + int(options.add_source_column) > 16384:
+                            raise PrismSheetError("合并后的列数超过 Excel 上限 16384")
                         copy_rows(
-                            first_ws,
+                            ws,
                             dst_ws,
                             1,
                             header_row,
@@ -570,21 +541,23 @@ def _merge_single_fidelity(
                             overrides=overrides,
                             sanitized_counter=sanitized_counter,
                         )
-                        copy_column_widths(first_ws, dst_ws)
-                        copy_merged_ranges(first_ws, dst_ws, 1, header_row, 1)
-                        copy_sheet_view(first_ws, dst_ws)
+                        copy_column_widths(ws, dst_ws)
+                        copy_merged_ranges(ws, dst_ws, 1, header_row, 1)
+                        copy_sheet_view(ws, dst_ws)
 
-                        source_col = target_count + 1 if options.add_source_column else None
+                        source_col = len(names) + 1 if options.add_source_column else None
                         if source_col:
                             _write_source_header(
-                                dst_ws, header_row, source_col, options.source_column_name, first_ws
+                                dst_ws, header_row, source_col, options.source_column_name, ws
                             )
                             dst_ws.column_dimensions[get_column_letter(source_col)].width = 28
                         dest_row = header_row + 1
 
                     col_map = _build_col_map(
-                        ws, header_row, target_index, target_count, path, reporter, overrides=overrides
+                        ws, dst_ws, header_row, target_index, source_col, path, reporter, names
                     )
+                    if dest_row + last_row - header_row - 1 > 1048576:
+                        raise PrismSheetError("合并后的行数超过 Excel 上限 1048576")
                     copied = copy_rows(
                         ws,
                         dst_ws,

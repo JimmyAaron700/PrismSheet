@@ -19,9 +19,11 @@ import zipfile
 import xml.etree.ElementTree as ET
 from contextlib import closing
 from dataclasses import dataclass, field
+from threading import Lock
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import openpyxl
+import pandas as pd
 from openpyxl.utils import column_index_from_string, get_column_letter
 
 from .common import (
@@ -182,18 +184,6 @@ def _scan_xlsx_formulas(path, sheet_name: Optional[str], sheet_index: int = 0) -
                         if _local(cell.tag) != "c":
                             continue
                         col_fallback += 1
-                        coord = cell.get("r")
-                        if coord:
-                            m = _COORD_RE.match(coord)
-                            if m:
-                                r = int(m.group(2))
-                                c = column_index_from_string(m.group(1).upper())
-                            else:
-                                r, c = row_num, col_fallback
-                        else:
-                            r, c = row_num, col_fallback
-                            coord = f"{get_column_letter(c)}{r}"
-
                         cell_type = cell.get("t", "")
                         has_formula = False
                         has_v = False
@@ -205,6 +195,20 @@ def _scan_xlsx_formulas(path, sheet_name: Optional[str], sheet_index: int = 0) -
                             elif ctag == "v":
                                 has_v = True
                                 v_text = child.text
+
+                        if not has_formula and cell_type != "e":
+                            continue
+                        coord = cell.get("r")
+                        if coord:
+                            m = _COORD_RE.match(coord)
+                            if m:
+                                r = int(m.group(2))
+                                c = column_index_from_string(m.group(1).upper())
+                            else:
+                                r, c = row_num, col_fallback
+                        else:
+                            r, c = row_num, col_fallback
+                            coord = f"{get_column_letter(c)}{r}"
 
                         if cell_type == "e":
                             err_code = v_text.strip() if v_text and v_text.strip() else "#VALUE!"
@@ -484,6 +488,133 @@ def detect_header_row(
     return best_row, normalize_header(raw_best)
 
 
+def inherit_vertical_merges(
+    path: str,
+    sheet_name: str,
+    header_row: int,
+    df: pd.DataFrame,
+    column: str,
+    reporter: Reporter,
+    empty_label: str = EMPTY_KEY_LABEL,
+    cache: Optional[SplitCache] = None,
+) -> Tuple[pd.DataFrame, int]:
+    """极速引擎：拆分列存在空值时，让纵向合并单元格覆盖的行继承左上角的值。
+
+    pandas 会把合并区域里"非左上角"的单元格读成空值，这些行若不处理会被错误地
+    归入「未分类」。这里用 :mod:`core.sheet_scan` 做一次轻量结构扫描：
+
+    * 只有拆分列**确实存在空值**时才扫描（否则合并不可能影响分组）；
+    * DataFrame 行与工作表行必须能严格对齐（行数一致），对不上就保持原样并告警，
+      **绝不靠猜测改写数据**。
+    """
+    keys = df[column].map(lambda v: normalize_key(v, empty_label))
+    blank_mask = keys == empty_label
+    if not bool(blank_mask.any()):
+        return df, 0
+
+    col_pos = df.columns.get_loc(column)
+    if not isinstance(col_pos, (int,)):  # 列名重复等异常情况
+        return df, 0
+
+    try:
+        structure = (cache.structure_for(path, sheet_name, df)
+                     if cache is not None else scan_structure(path, sheet_name))
+    except Exception:  # noqa: BLE001 — 结构扫描只是增强手段，失败时退回"空值归入未分类"
+        reporter.warn("无法读取合并单元格信息，拆分列中的空值将归入「未分类」")
+        return df, 0
+
+    vertical = structure.vertical_merges_in(col_pos + 1)
+    if not vertical:
+        return df, 0
+
+    # pandas 会保留表头之后、首条非空数据之前的整行空值，因此行号必须始终
+    # 从 header_row + 1 对齐，而不能从首个非空行对齐。后者遇到前置空行时
+    # 会误判为无法对齐，导致整批纵向合并键都不再继承。
+    first = header_row + 1
+    last = structure.last_nonblank_row
+    if last < first or last - first + 1 != len(df):
+        reporter.warn(
+            "检测到拆分列存在纵向合并单元格，但无法与数据行安全对齐；相关空值仍归入「未分类」"
+        )
+        return df, 0
+
+    result = df.copy(deep=False)
+    result[column] = df[column].copy()
+    filled = 0
+    for top, bottom, _min_col, _max_col in vertical:
+        if top <= header_row:
+            continue  # 合并区域起始于标题/表头，不属于数据区
+        top_idx = top - first
+        if top_idx < 0 or top_idx >= len(df) or blank_mask.iloc[top_idx]:
+            continue  # 左上角本身为空，或不在数据区
+        for row in range(top + 1, bottom + 1):
+            idx = row - first
+            if 0 <= idx < len(df) and bool(blank_mask.iloc[idx]):
+                result.iat[idx, col_pos] = df.iat[top_idx, col_pos]
+                blank_mask.iloc[idx] = False
+                filled += 1
+
+    if filled:
+        reporter.info(f"拆分列存在纵向合并单元格：已为 {filled} 行继承合并区域的值")
+    return result, filled
+
+
+class SplitCache:
+    """拆分页独享一张只读快照。按 DataFrame 深度估算限制驻留量。"""
+
+    def __init__(self):
+        self.lock = Lock()
+        self.entry = None
+        self.structure = None
+
+    def structure_for(self, path, sheet, df):
+        with self.lock:
+            if self.entry is None or self.entry[2] is not df:
+                return scan_structure(path, sheet)
+            if self.structure is None:
+                structure = scan_structure(path, sheet)
+                # 行对齐只需要最后一个非空行，不长期持有完整行号列表。
+                structure.nonblank_rows = structure.nonblank_rows[-1:]
+                self.structure = structure
+            return self.structure
+
+
+def _split_key(path, sheet, header):
+    stat = os.stat(path)
+    return (os.path.abspath(path), sheet, header, stat.st_dev, stat.st_ino,
+            stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+
+def read_split_frame(path, sheet, header, policy, reporter, cache):
+    def load():
+        report = inspect_and_resolve_sheet(path, sheet, policy=policy, reporter=reporter)
+        reporter.check_cancel()
+        df = read_dataframe(path, sheet, header, overrides=report.overrides)
+        return report, df
+
+    if cache is None:
+        return load()
+    with cache.lock:
+        reporter.check_cancel()
+        key = _split_key(path, sheet, header)
+        if cache.entry is not None and cache.entry[0] == key:
+            _, report, df = cache.entry
+            # 预览使用告警策略。禁止含公式时不能复用较宽松的校验结果。
+            if policy != FORMULA_BLOCK_ALL or not report.formula_count:
+                reporter.info("已复用拆分预览数据")
+                return report, df
+        cache.entry = None
+        cache.structure = None
+        report, df = load()
+        if key != _split_key(path, sheet, header):
+            raise ExcelFileError("读取期间源文件发生变化，请重新选择文件")
+        if not report.warnings and df.memory_usage(deep=True).sum() <= 64 * 1024**2:
+            # 只缓存无异常的结果，释放大批量的公式坐标映射。
+            report.overrides.clear()
+            cache.entry = (key, report, df)
+        return report, df
+
+
 def inspect_split_column(
     path: str,
     sheet_name: str,
@@ -491,24 +622,27 @@ def inspect_split_column(
     split_column: str,
     empty_label: str = EMPTY_KEY_LABEL,
     formula_policy: str = FORMULA_EVALUATE_OR_BLOCK,
+    cache: Optional[SplitCache] = None,
 ) -> SplitColumnPreview:
     """轻量预览拆分列的分组分布与潜在公式告警（不写磁盘）。"""
     preview = SplitColumnPreview()
-    report = inspect_and_resolve_sheet(
-        path, sheet_name, policy=FORMULA_EVALUATE_OR_WARN
+    report, df = read_split_frame(
+        path, sheet_name, header_row, FORMULA_EVALUATE_OR_WARN, Reporter(), cache
     )
-    if report.warnings:
+    if formula_policy == FORMULA_BLOCK_ALL and report.formula_count:
+        preview.formula_warning = f"检测到 {report.formula_count} 个公式单元格（当前策略将阻止执行）"
+    elif report.warnings:
         preview.formula_warning = report.warnings[0]
     elif report.evaluated_formula_count > 0:
         preview.formula_warning = f"已自动求值 {report.evaluated_formula_count} 个未缓存公式"
-    elif formula_policy == FORMULA_BLOCK_ALL and report.formula_count > 0:
-        preview.formula_warning = f"检测到 {report.formula_count} 个公式单元格（当前策略将阻止执行）"
 
-    df = read_dataframe(path, sheet_name, header_row, overrides=report.overrides)
     preview.total_rows = int(len(df))
     if df.empty or split_column not in df.columns:
         return preview
 
+    df, _ = inherit_vertical_merges(
+        path, sheet_name, header_row, df, split_column, Reporter(), empty_label, cache
+    )
     keys = df[split_column].map(lambda v: normalize_key(v, empty_label))
     counts: Dict[str, int] = {}
     for k in keys:
