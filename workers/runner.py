@@ -172,7 +172,14 @@ class TaskRunner(QObject):
         return self.wait(msecs)
 
     def release_finished(self) -> None:
-        """窗口关闭时调用：立即释放所有已结束的线程对象。"""
+        """窗口关闭时丢弃已结束任务的排队回调，避免访问即将销毁的控件。"""
+        # wait() 只等线程结束，Qt 主线程仍可能尚未收到结果及日志信号。
+        for task in list(self._tasks):
+            if task.worker is not None and task.worker.isFinished():
+                task.done = task.finalized = True
+                task.on_success = task.on_failed = task.on_cancelled = None
+                self._tasks.remove(task)
+                self._retire(task)
         while self._retired:
             self._retire(self._retired.pop(0))
 
@@ -187,23 +194,33 @@ class TaskRunner(QObject):
     # 槽函数（均由主线程事件循环调用）
     # ------------------------------------------------------------------
     def _on_log(self, task: _Task, message: str, level: str) -> None:
+        if task.finalized:
+            return
         self._log_panel.append(message, level)
 
     def _on_progress(self, task: _Task, current: int, total: int) -> None:
+        if task.finalized:
+            return
         if self._manages_progress:
             self._log_panel.set_progress(current, total)
 
     def _on_succeeded(self, task: _Task, result: object) -> None:
+        if task.finalized:
+            return
         task.done = True
         self._invoke(task.on_success, result)
         self._finalize(task)
 
     def _on_failed(self, task: _Task, message: str) -> None:
+        if task.finalized:
+            return
         task.done = True
         self._invoke(task.on_failed, message)
         self._finalize(task)
 
     def _on_cancelled(self, task: _Task) -> None:
+        if task.finalized:
+            return
         task.done = True
         self._invoke(task.on_cancelled)
         self._finalize(task)
