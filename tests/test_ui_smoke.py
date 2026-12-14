@@ -25,6 +25,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from PySide6.QtCore import QEvent, QMimeData, QPoint, QPointF, QRect, QSettings, Qt, QUrl  # noqa: E402
+from PySide6.QtGui import QShortcut  # noqa: E402
 from PySide6.QtGui import QDragEnterEvent, QDragLeaveEvent, QDropEvent, QFontDatabase, QImage, QMouseEvent, QPainter  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication,
@@ -40,6 +41,8 @@ import workers.merge_worker as merge_worker  # noqa: E402
 import workers.split_worker as split_worker  # noqa: E402
 from core.common import LOCKED_HINT, NO_WRITE_HINT, ExcelFileError  # noqa: E402
 from scripts.make_sample_data import make_ledger, make_sales  # noqa: E402
+from ui.catalog import PAGES, PageSpec, validate_pages  # noqa: E402
+from ui.page import WorkspacePage  # noqa: E402
 from ui.main_window import MainWindow  # noqa: E402
 from ui.motion import MaterialButton, MaterialSegmentedBar, WorkspaceTabs  # noqa: E402
 from ui.settings import user_settings  # noqa: E402
@@ -544,6 +547,15 @@ def test_stale_scan_failure_is_ignored(app, window, root) -> None:
           "当前文件确实失败时仍保留明确错误提示")
     split_tab.file_picker.set_file(sales)
     pump(app, lambda: not split_tab.scan_runner.busy)
+    sheet_token = split_tab._sheet_scan_token
+    header_token = split_tab._detect_token
+    split_tab.file_picker.clear_file()
+    split_tab._on_sheets_loaded(["过期工作表"], sheet_token)
+    split_tab._on_header_detected((9, ["过期表头"]), header_token)
+    check(split_tab.sheet_combo.count() == 0 and split_tab.column_combo.count() == 0,
+          "清空文件后忽略旧的工作表和表头识别结果")
+    split_tab.file_picker.set_file(sales)
+    pump(app, lambda: not split_tab.scan_runner.busy)
 
 
 def test_scan_does_not_reset_progress(app, window, root) -> None:
@@ -672,6 +684,10 @@ def test_close_waits_for_scan_thread(app, root) -> None:
     check(elapsed >= 0.8, f"关闭窗口时等待了扫描线程退出（耗时 {elapsed:.2f}s）")
     check(window.split_tab.scan_runner.any_running() is False, "关闭后没有仍在运行的扫描线程")
     check(window.split_tab.scan_runner.wait(1) is True, "所有线程均已结束")
+    with mock.patch.object(window.split_tab, "_on_sheets_loaded") as loaded:
+        app.processEvents()
+        check(not loaded.called and not window.split_tab.scan_runner.busy,
+              "关闭后丢弃迟到的扫描结果，不再触发下一轮读取")
     del window
 
 
@@ -732,6 +748,10 @@ def test_motion_and_new_ux_interactions(app, root) -> None:
     merge.file_panel.filter_edit.clear()
     check(not merge.file_panel.filter_notice(), "清除搜索后无隐藏文件提示")
 
+    stale_detection = merge._detect_token
+    merge.header_spin.setValue(3)
+    merge._on_header_detected((9, ["旧列"]), stale_detection)
+    check(merge.header_spin.value() == 3, "合并页手动选择表头后旧探测结果失效")
     merge.header_spin.setValue(1)
     merge._on_detect_header()
     check(pump(app, lambda: merge.header_spin.value() == 2, timeout_ms=5000),
@@ -747,9 +767,12 @@ def test_motion_and_new_ux_interactions(app, root) -> None:
     split_tab.header_spin.setValue(1)
     split_tab.file_picker.set_file(sales)
     check(pump(app, lambda: split_tab.sheet_combo.count() > 0), "拆分页加载 Sheet")
+    stale_column_token = split_tab._column_scan_token
     split_tab._on_detect_header()
     check(pump(app, lambda: split_tab.header_spin.value() == 2 and "区域" in _combo_items(split_tab.column_combo), timeout_ms=6000),
           "拆分页「自动识别」正确定位表头并回填列名")
+    split_tab._on_columns_loaded(["过期列名"], stale_column_token)
+    check("区域" in _combo_items(split_tab.column_combo), "自动识别结果不会被旧表头扫描覆盖")
     split_tab.column_combo.setCurrentText("区域")
     check(pump(app, lambda: "预计" in split_tab.split_preview_label.text() and "浦东新区" in split_tab.split_preview_label.text(), timeout_ms=6000),
           f"拆分页实时预览分组分布：{split_tab.split_preview_label.text()}")
@@ -786,6 +809,72 @@ def test_motion_and_new_ux_interactions(app, root) -> None:
     del window
 
 
+def test_workspace_extension(app) -> None:
+    """只在测试中注册额外页面，验证主窗口不依赖工具数量或顺序。"""
+    class ProbePage(WorkspacePage):
+        def receive_paths(self, paths):
+            self.received = paths
+
+        def save_settings(self):
+            self.saved = True
+
+        def shutdown_scans(self, msecs=3000):
+            self.stopped = True
+            return super().shutdown_scans(msecs)
+
+    extra = tuple(PageSpec(f"probe{i}", f"临时测试页面{i}", ProbePage, "仅测试") for i in range(12))
+    for invalid in ((), PAGES + PAGES[:1], PAGES + (PageSpec("other", "重复键", ProbePage, "", 1),)):
+        try:
+            validate_pages(invalid)
+        except ValueError:
+            check(True, "空清单、重复标识或重复快捷键会在创建页面之前被拒绝")
+        else:
+            raise AssertionError("无效页面清单未被拦截")
+
+    window = MainWindow(pages=extra + PAGES[::-1])
+    window.resize(980, 680)
+    window.show()
+    app.processEvents()
+    try:
+        nav = window.tabs._navigation
+        scroll = nav.horizontalScrollBar()
+        check(window.width() == 980 and scroll.isVisible(), "15 个页面仅导航行滚动，主窗口不被撑宽")
+        shortcut = next(s for s in window.findChildren(QShortcut) if s.key().toString() == "Ctrl+1")
+        shortcut.activated.emit()
+        app.processEvents()
+        check(window.tabs.currentWidget() is window.merge_tab and scroll.value() == scroll.maximum(),
+              "调换页面顺序后 Ctrl+1 仍定位到合并，末端标签完整可见")
+        first = window.pages["probe0"]
+        window.tabs.setCurrentWidget(first)
+        check(scroll.value() == 0, "切回首项时导航自动回到起点")
+        window.tabs.setFocus()
+        with mock.patch("ui.main_window.extract_clipboard_paths", return_value=["sample.xlsx"]):
+            window._paste_paths_to_active_tab()
+        check(first.received == ["sample.xlsx"], "粘贴交给新注册的当前页面")
+        window._on_busy_changed(True)
+        check(not first.isEnabled(), "新页面跟随全局忙碌态禁用")
+        window._on_busy_changed(False)
+        check(first.isEnabled(), "新页面随任务结束恢复")
+        for index in range(window.tabs.count()):
+            nav.bar.setTabText(index, "短")
+        window.resize(1680, 860)
+        app.processEvents()
+        check(not scroll.isVisible() and nav.height() == nav.bar.height(), "标签缩短且宽度足够时收回滚动条高度")
+        grid = first.bento_grid
+        grid.add_card(BentoCard("位置检查"), 0, 0, 6, 2)
+        for position in ((1, 5, 2), (2, 11, 2)):
+            try:
+                grid.add_card(BentoCard("无效位置"), *position)
+            except ValueError:
+                check(True, "网格拒绝跨行重叠及越界的卡片")
+            else:
+                raise AssertionError("错误卡片位置未被拦截")
+    finally:
+        window.close()
+    check(all(p.stopped and p.saved for p in window.pages.values() if isinstance(p, ProbePage)),
+          "所有新增页面都参与关闭检查和配置保存")
+
+
 def main() -> int:
     stub_dialogs()
     # 必须在 QApplication 之前设置；否则 Qt 可能已初始化 QSettings，
@@ -809,6 +898,14 @@ def main() -> int:
     make_ledger(ledger_b, "第二批", [["GC-002", "工程二", "管网", 200.0, "2026-04-02"]])
     make_sales(sales)
 
+    # PySide6 会将槽异常交给 sys.excepthook，普通 try/except 捕获不到。
+    slot_errors = []
+    previous_hook = sys.excepthook
+
+    def record_slot_error(kind, value, tb):
+        slot_errors.append("".join(traceback.format_exception(kind, value, tb)))
+
+    sys.excepthook = record_slot_error
     window = None
     try:
         window = MainWindow()
@@ -834,6 +931,10 @@ def main() -> int:
         test_preferences_restored(app)
         test_close_waits_for_scan_thread(app, root)
         test_motion_and_new_ux_interactions(app, root)
+        test_workspace_extension(app)
+        app.processEvents()
+        if slot_errors:
+            raise AssertionError("Qt 槽回调发生未处理异常\n" + "\n".join(slot_errors))
         print(f"\n全部通过：{PASSED} 项断言")
         return 0
     except AssertionError as exc:
@@ -843,6 +944,7 @@ def main() -> int:
         print(f"\n[ERROR]\n{traceback.format_exc()}")
         return 1
     finally:
+        sys.excepthook = previous_hook
         if window is not None:
             with mock.patch.object(QMessageBox, "question", staticmethod(lambda *a, **k: QMessageBox.Yes)):
                 window.runner.shutdown(5000)
