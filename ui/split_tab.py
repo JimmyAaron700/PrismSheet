@@ -30,7 +30,6 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QRadioButton,
     QSpinBox,
-    QVBoxLayout,
     QWidget,
 )
 
@@ -55,7 +54,8 @@ from workers.split_worker import (
 from .drop_list import SingleFilePicker
 from .motion import MaterialButton
 from .settings import user_settings
-from .widgets import BentoCard, BentoGrid, make_scroll_area, open_output_location
+from .page import WorkspacePage
+from .widgets import BentoCard, open_output_location
 
 _FORMULA_ITEMS = (
     ("读取公式实际值 · 异常阻止", FORMULA_EVALUATE_OR_BLOCK),
@@ -64,15 +64,12 @@ _FORMULA_ITEMS = (
 )
 
 
-class SplitTab(QWidget):
+class SplitTab(WorkspacePage):
     """按列拆分页签。"""
 
     def __init__(self, runner: TaskRunner, parent: Optional[QWidget] = None) -> None:
-        super().__init__(parent)
-        self.runner = runner
-        self.scan_runner = TaskRunner(runner.log_panel, self, manages_progress=False)
+        super().__init__(runner, parent)
         self._output_touched = False
-        self._busy = False
         self._sheet_scan_token = 0
         self._column_scan_token = 0
         self._detect_token = 0
@@ -92,13 +89,13 @@ class SplitTab(QWidget):
     def shutdown_scans(self, msecs: int = 3000) -> bool:
         """关闭窗口前等待扫描线程退出（必须在窗口销毁前调用）。"""
         self._preview_timer.stop()
-        ok = self.scan_runner.shutdown(msecs, quiet=True)
-        self.scan_runner.release_finished()
-        return ok
+        return super().shutdown_scans(msecs)
 
     # ------------------------------------------------------------------
+    def receive_paths(self, paths: List[str]) -> None:
+        self.file_picker.receive_paths(paths)
+
     def _build_ui(self) -> None:
-        self.setObjectName("WorkspacePage")
         source_box = BentoCard("01  源文件", "一次处理一个工作簿，选择后自动读取工作表与列名", self)
         self.file_badge = QLabel("未选择文件", self)
         self.file_badge.setObjectName("InfoBadge")
@@ -251,15 +248,12 @@ class SplitTab(QWidget):
         output_box.add_action(self.btn_open_result)
         output_box.add_action(self.btn_run)
 
-        self.bento_grid = BentoGrid(self)
         self.bento_grid.add_card(source_box, 0, 0, 12)
         self.bento_grid.add_card(link_box, 1, 0, 6)
         self.bento_grid.add_card(mode_box, 1, 6, 6)
         self.bento_grid.add_card(output_box, 2, 0, 12)
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(0, 2, 0, 0)
-        root.addWidget(make_scroll_area(self, self.bento_grid), 1)
+        self._mount_grid()
 
     # ------------------------------------------------------------------
     # 用户习惯
@@ -299,9 +293,6 @@ class SplitTab(QWidget):
     # ------------------------------------------------------------------
     # 联动
     # ------------------------------------------------------------------
-    def _log(self, message: str, level: str = "info") -> None:
-        self.runner.log(message, level)
-
     def _set_preview_pill(self, text: str, state: str = "idle") -> None:
         self.split_preview_label.setText(text)
         self.split_preview_label.setProperty("state", state)
@@ -315,6 +306,8 @@ class SplitTab(QWidget):
         self.column_combo.setEnabled(False)
         self.btn_rescan.setEnabled(False)
         self.btn_detect_header.setEnabled(False)
+        self._sheet_scan_token += 1
+        self._detect_token += 1
         self._column_scan_token += 1
         self._cache = SplitCache()
         self._preview_token += 1
@@ -346,7 +339,6 @@ class SplitTab(QWidget):
         self._log(f"已忽略额外的 {len(paths)} 个文件（拆分只处理单个文件）：{shown}{more}", "warn")
 
     def _scan_sheets(self, path: str) -> None:
-        self._sheet_scan_token += 1
         token = self._sheet_scan_token
         worker = SheetScanWorker(path)
         self.scan_runner.start(
@@ -403,6 +395,8 @@ class SplitTab(QWidget):
         row_num, columns = result
         if self._busy:
             return
+        # 表头识别与初次读列可能并行。识别成功后旧行号的列结果不得回填。
+        self._column_scan_token += 1
         self.header_spin.blockSignals(True)
         self.header_spin.setValue(int(row_num))
         self.header_spin.blockSignals(False)
@@ -410,6 +404,7 @@ class SplitTab(QWidget):
         self._log(f"自动识别表头：第 {row_num} 行（共 {len(columns)} 列）", "success")
 
     def _scan_columns(self) -> None:
+        self._detect_token += 1
         self._cache = SplitCache()
         self._preview_token += 1
         self._preview_timer.stop()

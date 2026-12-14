@@ -19,7 +19,6 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QRadioButton,
     QSpinBox,
-    QVBoxLayout,
     QWidget,
 )
 
@@ -35,7 +34,8 @@ from workers.runner import TaskRunner
 
 from .motion import MaterialButton
 from .settings import user_settings
-from .widgets import BentoCard, BentoGrid, FileListPanel, make_scroll_area, open_output_location
+from .page import WorkspacePage
+from .widgets import BentoCard, FileListPanel, open_output_location
 
 _FORMULA_ITEMS = (
     ("读取公式实际值 · 异常阻止", FORMULA_EVALUATE_OR_BLOCK),
@@ -44,32 +44,26 @@ _FORMULA_ITEMS = (
 )
 
 
-class MergeTab(QWidget):
+class MergeTab(WorkspacePage):
     """多表合并页签。
 
     只做三件事：收集参数 → 交给后台线程 → 把结果回显到日志。
     """
 
     def __init__(self, runner: TaskRunner, parent: Optional[QWidget] = None) -> None:
-        super().__init__(parent)
-        self.runner = runner
-        self.scan_runner = TaskRunner(runner.log_panel, self, manages_progress=False)
+        super().__init__(runner, parent)
         self._detect_token = 0
-        self._busy = False
         self._output_touched = False
         self._last_output = ""
         self._build_ui()
         self._load_settings()
         self._sync_mode()
 
-    def shutdown_scans(self, msecs: int = 3000) -> bool:
-        ok = self.scan_runner.shutdown(msecs, quiet=True)
-        self.scan_runner.release_finished()
-        return ok
-
     # ------------------------------------------------------------------
+    def receive_paths(self, paths: List[str]) -> None:
+        self.file_panel.add_paths(paths)
+
     def _build_ui(self) -> None:
-        self.setObjectName("WorkspacePage")
         self.file_panel = FileListPanel(
             title="01  待合并文件",
             subtitle="支持拖入、Ctrl+V 粘贴、排序调整合并顺序",
@@ -116,6 +110,9 @@ class MergeTab(QWidget):
         self.sheet_spin.setRange(1, 99)
         self.sheet_spin.setValue(1)
         self.sheet_spin.setMaximumWidth(76)
+        self.sheet_spin.valueChanged.connect(self._invalidate_detection)
+        self.header_spin.valueChanged.connect(self._invalidate_detection)
+        self.all_sheets_check.toggled.connect(self._invalidate_detection)
         self.sheet_spin.setToolTip("每个文件读取第几个工作表（默认第 1 个）")
 
         parameter_row = QHBoxLayout()
@@ -223,15 +220,12 @@ class MergeTab(QWidget):
         self.btn_run.clicked.connect(self._on_run)
         output_box.add_action(self.btn_run)
 
-        self.bento_grid = BentoGrid(self)
         self.bento_grid.add_card(self.file_panel, 0, 0, 7, 2)
         self.bento_grid.add_card(mode_box, 0, 7, 5)
         self.bento_grid.add_card(style_box, 1, 7, 5)
         self.bento_grid.add_card(output_box, 2, 0, 12)
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(0, 2, 0, 0)
-        root.addWidget(make_scroll_area(self, self.bento_grid), 1)
+        self._mount_grid()
 
     # ------------------------------------------------------------------
     # 用户习惯
@@ -316,7 +310,11 @@ class MergeTab(QWidget):
             self.engine_label.setText("pandas · 极速")
             self.engine_label.setToolTip("仅保留数据，不保留字体、底色、边框等样式")
 
+    def _invalidate_detection(self) -> None:
+        self._detect_token += 1
+
     def _on_files_changed(self, files: List[str]) -> None:
+        self._invalidate_detection()
         self.btn_detect_header.setEnabled(bool(files) and not self._busy)
         if self._output_touched or not files:
             return
@@ -383,9 +381,6 @@ class MergeTab(QWidget):
         if folder:
             self.output_edit.setText(folder)
             self._output_touched = True
-
-    def _log(self, message: str, level: str = "info") -> None:
-        self.runner.log(message, level)
 
     # ------------------------------------------------------------------
     # 执行

@@ -34,7 +34,8 @@ from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath
 from PySide6.QtWidgets import (
     QApplication,
     QGraphicsDropShadowEffect,
-    QHBoxLayout,
+    QFrame,
+    QScrollArea,
     QProgressBar,
     QPushButton,
     QSizePolicy,
@@ -153,6 +154,7 @@ class MaterialSegmentedBar(QWidget):
     """Material 3 胶囊导航条：选中指示胶囊带弹性滑入动画。"""
 
     currentChanged = Signal(int)
+    labelsChanged = Signal()
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -195,6 +197,7 @@ class MaterialSegmentedBar(QWidget):
 
     def add_tab(self, text: str) -> int:
         self._labels.append(text)
+        self.labelsChanged.emit()
         idx = len(self._labels) - 1
         self.updateGeometry()
         self._sync_indicator(animate=False)
@@ -213,6 +216,7 @@ class MaterialSegmentedBar(QWidget):
     def setTabText(self, index: int, text: str) -> None:  # noqa: N802
         if 0 <= index < len(self._labels):
             self._labels[index] = text
+            self.labelsChanged.emit()
             self.updateGeometry()
             self._sync_indicator(animate=False)
             self.update()
@@ -380,6 +384,44 @@ class _PageFadeOverlay(QWidget):
         painter.end()
 
 
+class _NavigationStrip(QScrollArea):
+    """短导航保持胶囊原宽。标签超出可用宽度时仅导航行滚动。"""
+
+    def __init__(self, bar: MaterialSegmentedBar, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.bar = bar
+        self.setFrameShape(QFrame.NoFrame)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.setWidget(bar)
+        self.viewport().setAutoFillBackground(False)
+        self.horizontalScrollBar().rangeChanged.connect(self._sync_height)
+        bar.currentChanged.connect(self.reveal_current)
+        self.refresh()
+
+    def _sync_height(self) -> None:
+        scroll = self.horizontalScrollBar()
+        extra = scroll.sizeHint().height() if scroll.maximum() > 0 else 0
+        self.setFixedHeight(self.bar.height() + extra)
+
+    def refresh(self) -> None:
+        self.bar.resize(self.bar.sizeHint())
+        self.bar._sync_indicator(animate=False)
+        self._sync_height()
+        self.reveal_current()
+
+    def reveal_current(self) -> None:
+        rects = self.bar._segment_rects()
+        if rects:
+            rect = rects[self.bar.currentIndex()]
+            self.ensureVisible(round(rect.center().x()), 0, round(rect.width() / 2) + 4, 0)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self.reveal_current()
+
+
 class WorkspaceTabs(QWidget):
     """Material 3 分段胶囊工作区切换器（API 兼容 QTabWidget）。"""
 
@@ -393,21 +435,22 @@ class WorkspaceTabs(QWidget):
         self._stack.setObjectName("WorkspaceStack")
         self._overlay = _PageFadeOverlay(self._stack)
 
-        bar_row = QHBoxLayout()
-        bar_row.setContentsMargins(0, 0, 0, 0)
-        bar_row.addWidget(self._bar)
-        bar_row.addStretch(1)
+        self._navigation = _NavigationStrip(self._bar, self)
+        self._bar.labelsChanged.connect(self._navigation.refresh)
+        self._bar.installEventFilter(self)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(8)
-        root.addLayout(bar_row)
+        root.addWidget(self._navigation)
         root.addWidget(self._stack, 1)
 
         self._bar.currentChanged.connect(self._on_bar_changed)
         self._stack.installEventFilter(self)
 
     def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        if watched is self._bar and event.type() in (QEvent.FontChange, QEvent.StyleChange):
+            self._navigation.refresh()
         if watched is self._stack and event.type() == QEvent.Resize:
             self._overlay.setGeometry(self._stack.rect())
         return super().eventFilter(watched, event)

@@ -194,18 +194,33 @@ class BentoGrid(QWidget):
         column_span: int = 1,
         row_span: int = 1,
     ) -> None:
+        if row < 0 or column < 0 or row_span < 1 or column_span < 1 or column + column_span > 12:
+            raise ValueError("卡片位置必须位于 12 列网格内，跨行和跨列数必须为正")
+        for other in self._placements:
+            if other.widget is widget or (
+                row < other.row + other.row_span and other.row < row + row_span
+                and column < other.column + other.column_span and other.column < column + column_span
+            ):
+                raise ValueError(f"卡片重复或位置重叠：第 {row + 1} 行，第 {column + 1} 列")
         widget.setParent(self)
         self._placements.append(BentoPlacement(widget, row, column, column_span, row_span))
+        self._placements.sort(key=lambda item: (item.row, item.column))
         widget.show()
         self._reflow()
 
     def minimum_height_for_width(self, width: int) -> int:
         """按目标宽度无副作用计算单列或 12 列模式下的真实最小高度。"""
-        compact = width < self.breakpoint
-        ordered = sorted(self._placements, key=lambda item: (item.row, item.column))
+        heights = self._row_heights(width < self.breakpoint)
+        return self._total_height(heights)
+
+    def _total_height(self, heights: List[int]) -> int:
+        return sum(heights) + self.GAP * max(0, len(heights) - 1) + self.MARGIN * 2
+
+    def _row_heights(self, compact: bool) -> List[int]:
+        """滚动范围计算与实际卡片摆放共用一套行高规则。"""
+        ordered = self._placements
         if compact:
-            heights = [max(0, p.widget.minimumSizeHint().height()) for p in ordered]
-            return sum(heights) + self.GAP * max(0, len(heights) - 1) + self.MARGIN * 2
+            return [max(0, p.widget.minimumSizeHint().height()) for p in ordered]
         row_count = max((p.row + p.row_span for p in ordered), default=0)
         heights = [0] * row_count
         for p in ordered:
@@ -219,7 +234,7 @@ class BentoGrid(QWidget):
             deficit = max(0, p.widget.minimumSizeHint().height()) - available
             if deficit > 0:
                 heights[p.row + p.row_span - 1] += deficit
-        return sum(heights) + self.GAP * max(0, row_count - 1) + self.MARGIN * 2
+        return heights
 
     def refresh(self) -> None:
         """主题或字体变化后，重新计算卡片最小高度与滚动范围。"""
@@ -256,47 +271,30 @@ class BentoGrid(QWidget):
         try:
             compact = self.width() < self.breakpoint
             self._compact = compact
-            ordered = sorted(self._placements, key=lambda item: (item.row, item.column))
+            ordered = self._placements
+            heights = self._row_heights(compact)
+            self._minimum_height = self._total_height(heights)
             for placement in ordered:
                 height = max(0, placement.widget.minimumSizeHint().height())
                 placement.widget.setMinimumHeight(height)
 
             avail_w = max(0, self.width() - self.MARGIN * 2)
             if compact:
-                heights = [placement.widget.minimumHeight() for placement in ordered]
                 weights = [
                     1 if placement.widget.sizePolicy().verticalPolicy() == QSizePolicy.Expanding else 0
                     for placement in ordered
                 ]
-                self._minimum_height = (
-                    sum(heights) + self.GAP * max(0, len(heights) - 1) + self.MARGIN * 2
-                )
                 self._grow(heights, weights, self.height() - self._minimum_height)
                 y = self.MARGIN
                 for placement, height in zip(ordered, heights):
                     placement.widget.setGeometry(self.MARGIN, y, avail_w, height)
                     y += height + self.GAP
             else:
-                row_count = max((p.row + p.row_span for p in ordered), default=0)
-                heights = [0] * row_count
-                weights = [0] * row_count
+                weights = [0] * len(heights)
                 for placement in ordered:
-                    if placement.row_span == 1:
-                        heights[placement.row] = max(heights[placement.row], placement.widget.minimumHeight())
                     if placement.widget.sizePolicy().verticalPolicy() == QSizePolicy.Expanding:
                         for row in range(placement.row, placement.row + placement.row_span):
                             weights[row] = 1
-                for placement in ordered:
-                    if placement.row_span <= 1:
-                        continue
-                    rows = range(placement.row, placement.row + placement.row_span)
-                    available = sum(heights[row] for row in rows) + self.GAP * (placement.row_span - 1)
-                    deficit = placement.widget.minimumHeight() - available
-                    if deficit > 0:
-                        heights[placement.row + placement.row_span - 1] += deficit
-                self._minimum_height = (
-                    sum(heights) + self.GAP * max(0, row_count - 1) + self.MARGIN * 2
-                )
                 self._grow(heights, weights, self.height() - self._minimum_height)
 
                 column_width = (avail_w - self.GAP * 11) / 12

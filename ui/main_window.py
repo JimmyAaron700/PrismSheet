@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
-"""ui.main_window —— 主窗口：M3 分段胶囊导航切换三大模块 + 底部可折叠日志。"""
+"""ui.main_window —— 主窗口：M3 分段胶囊导航切换工作区页面 + 底部可折叠日志。"""
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Optional
 
 from PySide6.QtCore import Qt
@@ -20,12 +21,11 @@ from PySide6.QtWidgets import (
 
 from workers.runner import TaskRunner
 
+from .catalog import PAGES, PageSpec, validate_pages
 from .drop_list import extract_clipboard_paths
-from .merge_tab import MergeTab
 from .motion import MaterialButton, WorkspaceTabs
-from .rename_tab import RenameTab
+from .page import WorkspacePage
 from .settings import user_settings
-from .split_tab import SplitTab
 from .theme import apply_theme, make_app_icon, resolve_theme_name
 from .widgets import LogPanel
 
@@ -37,8 +37,9 @@ PRIVACY_MESSAGE = "本地处理 · 公式求值与拦截 · 输出防覆盖"
 class MainWindow(QMainWindow):
     """主窗口。"""
 
-    def __init__(self, parent: Optional[QWidget] = None) -> None:
+    def __init__(self, parent: Optional[QWidget] = None, *, pages: tuple[PageSpec, ...] = PAGES) -> None:
         super().__init__(parent)
+        validate_pages(pages)
         self._settings = user_settings()
         saved_theme = self._settings.value("ui/theme", "", type=str).strip()
         self._theme_name = resolve_theme_name(saved_theme or None)
@@ -57,14 +58,10 @@ class MainWindow(QMainWindow):
         self.runner.busyChanged.connect(self._on_busy_changed)
         self.log_panel.cancelRequested.connect(self.runner.cancel)
 
-        # ---- 三大页签：Material 3 分段胶囊导航 ----
-        self.merge_tab = MergeTab(self.runner, self)
-        self.split_tab = SplitTab(self.runner, self)
-        self.rename_tab = RenameTab(self.runner, self)
         self.tabs = WorkspaceTabs(self)
-        self.tabs.addTab(self.merge_tab, "多表合并")
-        self.tabs.addTab(self.split_tab, "按列拆分")
-        self.tabs.addTab(self.rename_tab, "批量重命名")
+        self._specs = pages
+        self.pages: dict[str, WorkspacePage] = {}
+        self._build_pages()
 
         # ---- Material 应用栏：品牌、隐私承诺、主题入口 ----
         app_header = QFrame(self)
@@ -116,15 +113,41 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
         self._build_menu()
         self._install_shortcuts()
-        self.statusBar().showMessage("就绪 · 所有文件仅在本机处理（支持 Ctrl+1/2/3 切换页签，Ctrl+V 粘贴文件）")
+        self.statusBar().showMessage(self._ready_message)
 
         self.log_panel.append("PrismSheet 已启动。支持拖入文件/文件夹、Ctrl+V 粘贴路径及未缓存公式本地求值。", "info")
 
     # ------------------------------------------------------------------
+    def _build_pages(self) -> None:
+        for spec in self._specs:
+            page = spec.page_type(self.runner, self.tabs)
+            self.pages[spec.key] = page
+            self.tabs.addTab(page, spec.title)
+
+    # 保留原有调用方使用的具名页面入口，导航与任务分发只依赖注册清单。
+    @property
+    def merge_tab(self):
+        return self.pages["merge"]
+
+    @property
+    def split_tab(self):
+        return self.pages["split"]
+
+    @property
+    def rename_tab(self):
+        return self.pages["rename"]
+
     def _install_shortcuts(self) -> None:
-        QShortcut(QKeySequence("Ctrl+1"), self, activated=lambda: self.tabs.setCurrentIndex(0))
-        QShortcut(QKeySequence("Ctrl+2"), self, activated=lambda: self.tabs.setCurrentIndex(1))
-        QShortcut(QKeySequence("Ctrl+3"), self, activated=lambda: self.tabs.setCurrentIndex(2))
+        keys = []
+        for spec in self._specs:
+            if spec.shortcut is not None:
+                keys.append(str(spec.shortcut))
+                QShortcut(
+                    QKeySequence(f"Ctrl+{spec.shortcut}"), self,
+                    activated=partial(self.tabs.setCurrentWidget, self.pages[spec.key]),
+                )
+        hint = f"Ctrl+{'/'.join(keys)} 切换页签，" if keys else ""
+        self._ready_message = f"就绪 · 所有文件仅在本机处理（支持 {hint}Ctrl+V 粘贴文件）"
         QShortcut(QKeySequence("Ctrl+V"), self, activated=self._paste_paths_to_active_tab)
 
     def _paste_paths_to_active_tab(self) -> None:
@@ -137,12 +160,8 @@ class MainWindow(QMainWindow):
         if not paths:
             return
         current = self.tabs.currentWidget()
-        if current is self.merge_tab:
-            self.merge_tab.file_panel.add_paths(paths)
-        elif current is self.split_tab:
-            self.split_tab.file_picker.receive_paths(paths)
-        elif current is self.rename_tab:
-            self.rename_tab.file_panel.add_paths(paths)
+        if isinstance(current, WorkspacePage):
+            current.receive_paths(paths)
 
     # ------------------------------------------------------------------
     def _sync_theme_button(self) -> None:
@@ -174,35 +193,34 @@ class MainWindow(QMainWindow):
         help_menu.addAction(about_action)
 
     def _show_about(self) -> None:
+        details = "".join(f"· {spec.title}：{spec.description}\n" for spec in self._specs)
         QMessageBox.information(
             self,
             "关于 PrismSheet",
             f"PrismSheet v{APP_VERSION} —— 本地 Excel 批处理工具\n\n"
-            "· 多表合并：单 Sheet 纵向合并 / 多 Sheet 工作簿 / 合并全部工作表\n"
-            "· 按列拆分：独立文件 / 多 Sheet 工作簿 / 模糊搜索列与实时分组预览\n"
-            "· 批量重命名：前缀/后缀/替换/大小写/序号/实时预览/安全撤销\n"
+            f"{details}"
             "· 安全防护：本地安全公式求值、错误单元格拦截、非法控制字符清洗\n\n"
             "双引擎：pandas 极速模式 + openpyxl 保真模式",
         )
 
     # ------------------------------------------------------------------
     def _on_busy_changed(self, busy: bool) -> None:
-        """任务开始/结束：统一禁用/恢复三个页签的操作控件。"""
-        for tab in (self.merge_tab, self.split_tab, self.rename_tab):
+        """任务开始/结束：统一禁用/恢复各页签的操作控件。"""
+        for tab in self.pages.values():
             tab.set_busy(busy)
         self.log_panel.set_cancel_enabled(busy)
         self.banner.setText("任务执行中 · 可在运行日志中中止" if busy else PRIVACY_MESSAGE)
-        self.statusBar().showMessage("任务执行中…" if busy else "就绪 · 所有文件仅在本机处理")
+        self.statusBar().showMessage("任务执行中…" if busy else self._ready_message)
 
     # ------------------------------------------------------------------
     def _save_settings(self) -> None:
         self._settings.setValue("window/geometry", self.saveGeometry())
-        for tab in (self.merge_tab, self.split_tab, self.rename_tab):
+        for tab in self.pages.values():
             tab.save_settings()
         self._settings.sync()
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
-        """关闭窗口前确保**所有**后台线程（主任务 + 拆分页的扫描任务）都已退出。"""
+        """关闭窗口前确保**所有**后台线程（主任务 + 各页扫描任务）都已退出。"""
         if self.runner.busy:
             answer = QMessageBox.question(
                 self,
@@ -219,15 +237,11 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
 
-        if not self.split_tab.shutdown_scans(3000):
-            QMessageBox.warning(self, "提示", "后台读取尚未结束，请稍后再试关闭窗口。")
-            event.ignore()
-            return
-
-        if not self.merge_tab.shutdown_scans(3000):
-            QMessageBox.warning(self, "提示", "表头探测尚未结束，请稍后再试关闭窗口。")
-            event.ignore()
-            return
+        for spec in self._specs:
+            if not self.pages[spec.key].shutdown_scans(3000):
+                QMessageBox.warning(self, "提示", f"「{spec.title}」后台读取尚未结束，请稍后再试关闭窗口。")
+                event.ignore()
+                return
 
         self._save_settings()
         self.runner.release_finished()

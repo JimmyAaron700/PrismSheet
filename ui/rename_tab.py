@@ -31,7 +31,6 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
-    QVBoxLayout,
     QWidget,
 )
 
@@ -52,7 +51,8 @@ from workers.runner import TaskRunner
 from .motion import MaterialButton
 from .settings import user_settings
 from .theme import RED, WHITE
-from .widgets import BentoCard, BentoGrid, FileListPanel, make_scroll_area
+from .page import WorkspacePage
+from .widgets import BentoCard, FileListPanel
 
 _CASE_ITEMS = (
     ("保持原样", "keep"),
@@ -61,15 +61,13 @@ _CASE_ITEMS = (
 )
 
 
-class RenameTab(QWidget):
+class RenameTab(WorkspacePage):
     """批量重命名页签。"""
 
     def __init__(self, runner: TaskRunner, parent: Optional[QWidget] = None) -> None:
-        super().__init__(parent)
-        self.runner = runner
+        super().__init__(runner, parent)
         self._plan: List[RenamePlanItem] = []
         self._last_executed_items: List[RenamePlanItem] = []
-        self._busy = False
 
         self._live_timer = QTimer(self)
         self._live_timer.setSingleShot(True)
@@ -81,8 +79,14 @@ class RenameTab(QWidget):
         self._invalidate_plan("请先添加文件并生成预览")
 
     # ------------------------------------------------------------------
+    def shutdown_scans(self, msecs: int = 3000) -> bool:
+        self._live_timer.stop()
+        return super().shutdown_scans(msecs)
+
+    def receive_paths(self, paths: List[str]) -> None:
+        self.file_panel.add_paths(paths)
+
     def _build_ui(self) -> None:
-        self.setObjectName("WorkspacePage")
         self.file_panel = FileListPanel(
             title="01  待重命名文件",
             subtitle="支持排序/上移下移以精确控制递增序号",
@@ -229,14 +233,11 @@ class RenameTab(QWidget):
         preview_box.add_action(self.btn_preview)
         preview_box.add_action(self.btn_execute)
 
-        self.bento_grid = BentoGrid(self)
         self.bento_grid.add_card(self.file_panel, 0, 0, 5)
         self.bento_grid.add_card(rules_box, 0, 5, 7)
         self.bento_grid.add_card(preview_box, 1, 0, 12)
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(0, 2, 0, 0)
-        root.addWidget(make_scroll_area(self, self.bento_grid), 1)
+        self._mount_grid()
 
         # 规则变化 → 预览失效（开启实时预览时自动防抖重算）
         for widget in (
@@ -302,9 +303,6 @@ class RenameTab(QWidget):
         settings.setValue("rename/live_preview", self.live_preview_check.isChecked())
 
     # ------------------------------------------------------------------
-    def _log(self, message: str, level: str = "info") -> None:
-        self.runner.log(message, level)
-
     def _sync_seq_controls(self, enabled: bool) -> None:
         for widget in (self.seq_start_spin, self.seq_digits_spin, self.seq_pos_combo, self.seq_sep_edit):
             widget.setEnabled(enabled and not self._busy)
