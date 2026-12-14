@@ -647,7 +647,7 @@ class FileListPanel(BentoCard):
         self.recursive_check.toggled.connect(self._recollect)
 
         self.filter_edit = QLineEdit(self)
-        self.filter_edit.setPlaceholderText("按文件名快速过滤…")
+        self.filter_edit.setPlaceholderText("搜索文件（仍处理全部）…")
         self.filter_edit.setClearButtonEnabled(True)
         self.filter_edit.textChanged.connect(self._apply_filter)
 
@@ -846,6 +846,10 @@ class FileListPanel(BentoCard):
         self._apply_filter(self.filter_edit.text())
         self._refresh_count()
         self.filesChanged.emit(self.files())
+
+    def filter_notice(self) -> str:
+        hidden = sum(self.list_widget.item(i).isHidden() for i in range(self.list_widget.count()))
+        return f"搜索只影响显示，隐藏的 {hidden} 个文件也在处理范围内。\n\n" if hidden else ""
 
     def _apply_filter(self, keyword: str) -> None:
         needle = keyword.strip().casefold()

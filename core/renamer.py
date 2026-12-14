@@ -84,6 +84,11 @@ class RenameRules:
             raise PrismSheetError("序号起始值不能为负数")
 
 
+def _identity(path: str) -> Tuple[int, int, int, int]:
+    stat = os.stat(path, follow_symlinks=False)
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
 @dataclass
 class RenamePlanItem:
     path: str
@@ -91,6 +96,7 @@ class RenamePlanItem:
     new_name: str
     status: str = STATUS_OK
     message: str = ""
+    identity: Optional[Tuple[int, int, int, int]] = None
 
     @property
     def directory(self) -> str:
@@ -242,7 +248,7 @@ def build_plan(
         new_stem = apply_rules(stem, rules, index)
         new_name = f"{new_stem}{ext}"
 
-        item = RenamePlanItem(path=path, old_name=old_name, new_name=new_name)
+        item = RenamePlanItem(path=path, old_name=old_name, new_name=new_name, identity=_identity(path))
 
         if not new_stem.strip():
             item.status = STATUS_ERROR
@@ -293,6 +299,8 @@ def build_undo_plan(executed_items: List[RenamePlanItem]) -> List[RenamePlanItem
         current_path = item.target_path
         if not os.path.isfile(current_path):
             raise PrismSheetError(f"无法撤销，文件已不存在或被移动：{current_path}")
+        if item.identity is None or item.identity != _identity(current_path):
+            raise PrismSheetError(f"无法撤销，文件已被替换或修改：{current_path}")
         undo_items.append(
             RenamePlanItem(
                 path=current_path,
@@ -300,6 +308,7 @@ def build_undo_plan(executed_items: List[RenamePlanItem]) -> List[RenamePlanItem
                 new_name=item.old_name,
                 status=STATUS_OK,
                 message="撤销上次重命名",
+                identity=item.identity,
             )
         )
     _detect_conflicts(undo_items)
@@ -351,8 +360,11 @@ def execute_plan(
         for index, item in enumerate(targets, start=1):
             reporter.check_cancel()
             if not os.path.isfile(item.path):
-                result.failed.append((item.old_name, "源文件已不存在"))
-                continue
+                raise PrismSheetError(f"源文件已不存在：{item.path}")
+            identity = _identity(item.path)
+            if item.identity is not None and item.identity != identity:
+                raise PrismSheetError(f"文件已被替换或修改，请重新预览：{item.path}")
+            item.identity = identity
             ext = os.path.splitext(item.old_name)[1]
             temp = os.path.join(item.directory, f".prismsheet_tmp_{uuid.uuid4().hex}{ext}")
             os.rename(item.path, temp)

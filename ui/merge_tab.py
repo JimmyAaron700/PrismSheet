@@ -448,6 +448,12 @@ class MergeTab(QWidget):
         if options is None:
             return
 
+        notice = self.file_panel.filter_notice()
+        if notice and QMessageBox.question(
+            self, "确认合并范围", notice + f"继续合并全部 {len(options.files)} 个文件？",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        ) != QMessageBox.Yes:
+            return
         self.save_settings()
         worker = MergeWorker(options)
         started = self.runner.start(

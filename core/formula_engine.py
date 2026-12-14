@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import math
+from decimal import Decimal, ROUND_HALF_UP, localcontext
 import re
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
@@ -969,11 +970,15 @@ def _fn_round(ev, args, sheet, depth):
         raise FormulaEvalError("ROUND 需要 2 个参数")
     num = _to_number(_eval_scalar(ev, args[0], sheet, depth))
     digits = int(_to_number(_eval_scalar(ev, args[1], sheet, depth)))
-    factor = 10 ** digits
-    if digits >= 0:
-        val = math.floor(num * factor + 0.5) / factor if num >= 0 else -math.floor(-num * factor + 0.5) / factor
-    else:
-        val = round(num, digits)
+    # 用十进制表示处理正负中点，避免二进制乘法误差和 Python 偶数舍入。
+    value = Decimal(str(num))
+    if digits >= -value.as_tuple().exponent:
+        return _clean_number(num)
+    if -digits > value.adjusted() + 1:
+        return 0
+    with localcontext() as ctx:
+        ctx.prec = max(28, len(value.as_tuple().digits) + 1)
+        val = float(value.quantize(Decimal(1).scaleb(-digits), rounding=ROUND_HALF_UP))
     return _clean_number(val)
 
 

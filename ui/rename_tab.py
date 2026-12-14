@@ -500,7 +500,7 @@ class RenameTab(QWidget):
         answer = QMessageBox.question(
             self,
             "确认执行",
-            f"即将重命名 {len(targets)} 个文件，此操作会直接修改磁盘文件名。\n\n是否继续？",
+            self.file_panel.filter_notice() + f"即将重命名 {len(targets)} 个文件，此操作会直接修改磁盘文件名。\n\n是否继续？",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
