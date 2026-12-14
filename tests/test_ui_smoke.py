@@ -728,7 +728,9 @@ def test_motion_and_new_ux_interactions(app, root) -> None:
           and merge.file_panel.list_widget.item(1).isHidden() is False
           and len(merge.file_panel.files()) == 2,
           "文件名快速过滤仅隐藏显示项而不丢失列表中的待处理文件")
+    check("隐藏的 1 个文件" in merge.file_panel.filter_notice(), "过滤时执行提示包含隐藏数量")
     merge.file_panel.filter_edit.clear()
+    check(not merge.file_panel.filter_notice(), "清除搜索后无隐藏文件提示")
 
     merge.header_spin.setValue(1)
     merge._on_detect_header()

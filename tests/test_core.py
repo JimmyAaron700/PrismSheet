@@ -486,7 +486,7 @@ def test_merge_column_alignment(tmp: str) -> None:
         check(ws["A8"].value == "S-101" and ws["C8"].value == "戊公司" and ws["F8"].value == 7,
               "保真：列顺序不同也能按表头名映射到正确位置")
         check(ws["E8"].value is None, "保真：缺失的列留空")
-        check(ws.max_column == 6, "保真：多出的列不进入结果（以首表结构为准）")
+        check(ws.max_column == 7 and ws["G2"].value == "备注", "保真：多出的列按并集追加")
     finally:
         wb.close()
     check(has_log(logs, "不在首表结构中", "warn"), "多出的列给出警告")
@@ -512,7 +512,7 @@ def test_merge_output_safety(tmp: str) -> None:
           "已存在的输出文件不被覆盖，自动追加 (1)")
     check(not leftovers(out_dir), "输出目录没有残留临时文件")
 
-    with mock.patch("pandas.DataFrame.to_excel", side_effect=OSError("disk full")):
+    with mock.patch("openpyxl.workbook.workbook.Workbook.save", side_effect=OSError("disk full")):
         raises(PrismSheetError, "写出失败时任务以业务异常结束", merge_files,
                MergeOptions(files=[paths["a"]], output_path=join(out_dir, "broken.xlsx"), header_row=2))
     check(not os.path.exists(join(out_dir, "broken.xlsx")) and not leftovers(out_dir),
