@@ -32,6 +32,8 @@ PrismSheet 是一款 Windows 本地 Excel 批处理工具，基于 PySide6、pan
 
 ## 直接使用 exe
 
+从 [GitHub Releases](https://github.com/JimmyAaron700/PrismSheet/releases/latest) 下载文件名带有 `Windows-x64` 的 ZIP，完整解压后打开 `PrismSheet` 文件夹，双击 `PrismSheet.exe`。GitHub 自动生成的 Source code 压缩包仅包含源码。
+
 打包产物位于 `dist/PrismSheet/PrismSheet.exe`，双击即可运行，无需安装 Python。发布或复制时请保留整个 `PrismSheet` 文件夹，不能只复制其中的 exe，否则会缺少运行依赖。目录版无需在启动时自解压组件，适合作为正式分发形式。
 
 ## 从源码运行

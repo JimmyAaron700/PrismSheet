@@ -27,6 +27,7 @@
 ```text
 PrismSheet/
 ├── main.py                      # 程序入口：QApplication、主题、主窗口、全局异常钩子
+├── version.py                   # APP_VERSION 统一提供界面、Qt 应用及 Windows EXE 文件和产品版本
 ├── build.ps1                    # 一键打包脚本（调用根目录 spec，支持冒烟测试）
 ├── PrismSheet.spec              # 可复现 PyInstaller 配置（隐式导入 / 排除模块 / 图标）
 ├── requirements.txt             # 运行时依赖（锁定版本）

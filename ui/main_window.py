@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from version import APP_VERSION
 from workers.runner import TaskRunner
 
 from .catalog import PAGES, PageSpec, validate_pages
@@ -29,7 +30,6 @@ from .settings import user_settings
 from .theme import apply_theme, make_app_icon, resolve_theme_name
 from .widgets import LogPanel
 
-APP_VERSION = "1.1.0"
 APP_TITLE = f"PrismSheet v{APP_VERSION} —— 本地 Excel 批处理工具"
 PRIVACY_MESSAGE = "本地处理 · 公式求值与拦截 · 输出防覆盖"
 

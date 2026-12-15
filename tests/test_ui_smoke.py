@@ -30,6 +30,7 @@ from PySide6.QtGui import QDragEnterEvent, QDragLeaveEvent, QDropEvent, QFontDat
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication,
     QHeaderView,
+    QLabel,
     QMessageBox,
     QScrollArea,
     QStyle,
@@ -44,6 +45,7 @@ from scripts.make_sample_data import make_ledger, make_sales  # noqa: E402
 from ui.catalog import PAGES, PageSpec, validate_pages  # noqa: E402
 from ui.page import WorkspacePage  # noqa: E402
 from ui.main_window import MainWindow  # noqa: E402
+from version import APP_VERSION  # noqa: E402
 from ui.motion import MaterialButton, MaterialSegmentedBar, WorkspaceTabs  # noqa: E402
 from ui.settings import user_settings  # noqa: E402
 from ui.theme import MaterialStyle, apply_theme, make_app_icon, resource_path  # noqa: E402
@@ -179,7 +181,9 @@ def test_window_and_theme(app, window) -> None:
     check("QSpinBox::up-button" not in qss and "QComboBox::drop-down" not in qss,
           "浅色主题不样式化微调框/下拉框子控件（保证箭头可见）")
     check(window.banner.objectName() == "Banner", "顶部说明条由主题统一着色（无内联样式）")
-    check("PrismSheet v1.1.0" in window.windowTitle(), "窗口标题包含统一版本号")
+    check(f"PrismSheet v{APP_VERSION}" in window.windowTitle()
+          and window.findChild(QLabel, "VersionBadge").text() == f"v{APP_VERSION}",
+          "窗口标题与版本徽章包含统一版本号")
     check(window.log_panel.cancel_button.text() == "中止任务", "进度条旁提供「中止任务」按钮")
     check(window.rename_tab.table.horizontalHeader().sectionResizeMode(0) == QHeaderView.Interactive,
           "重命名预览列宽支持用户拖拽调整")

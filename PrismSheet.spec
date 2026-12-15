@@ -8,12 +8,30 @@
 """
 
 import os
+import runpy
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_submodules
+from PyInstaller.utils.win32 import versioninfo as vi
 
 # SPECPATH 是本 spec 所在目录；源码、图标与 PyInstaller 的 build/dist 路径分开处理。
 ROOT = Path(SPECPATH).resolve()
+app_version = runpy.run_path(str(ROOT / "version.py"))["APP_VERSION"]
+version_tuple = (*map(int, app_version.split(".")), 0)
+win_version = vi.VSVersionInfo(
+    ffi=vi.FixedFileInfo(filevers=version_tuple, prodvers=version_tuple, mask=0x3f,
+                         flags=0, OS=0x40004, fileType=1, subtype=0, date=(0, 0)),
+    kids=[
+        vi.StringFileInfo([vi.StringTable("080404b0", [
+            vi.StringStruct("FileDescription", "PrismSheet 本地 Excel 批处理工具"),
+            vi.StringStruct("FileVersion", app_version),
+            vi.StringStruct("OriginalFilename", "PrismSheet.exe"),
+            vi.StringStruct("ProductName", "PrismSheet"),
+            vi.StringStruct("ProductVersion", app_version),
+        ])]),
+        vi.VarFileInfo([vi.VarStruct("Translation", [0x0804, 1200])]),
+    ],
+)
 MAIN = ROOT / "main.py"
 ICON = ROOT / "assets" / "icon.ico"
 # 从项目根目录调用时，PyInstaller 分别写入 build/ 与 dist/。
@@ -113,6 +131,7 @@ exe = EXE(
     [],
     exclude_binaries=True,
     name="PrismSheet",
+    version=win_version,
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

@@ -26,7 +26,8 @@ if getattr(sys, "frozen", False):
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QMessageBox
 
-from ui.main_window import APP_VERSION, MainWindow
+from ui.main_window import MainWindow
+from version import APP_VERSION
 from ui.theme import make_app_icon
 
 APP_NAME = "PrismSheet"
