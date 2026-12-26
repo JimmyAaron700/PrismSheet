@@ -44,7 +44,7 @@ PrismSheet/
 │   ├── style_utils.py           # openpyxl 样式保真拷贝（copy.copy 深拷贝）、合并区域迁移、被切断合并的补齐
 │   ├── sheet_scan.py            # 轻量结构扫描：只读合并区域与非空行（供极速引擎使用）
 │   ├── merger.py                # 模块一：多表合并（4 种组合 + 全部工作表合并 + 公式策略）
-│   ├── splitter.py              # 模块二：按列拆分（4 种组合 + 纵向合并继承 + 自定义空值名 + 公式策略）
+│   ├── splitter.py              # 模块二：按列值分组或整表导出，共用暂存与命名保护
 │   └── renamer.py               # 模块三：批量重命名（预览计划 + 大小写 + 冲突判定 + 两阶段执行 + 安全撤销）
 ├── workers/                     # 异步线程层（QThread + Signal）
 │   ├── signals.py               # WorkerSignals：log / progress / succeeded / failed / cancelled
@@ -73,7 +73,8 @@ PrismSheet/
 │   ├── test_edge_cases.py       # 极端脏数据回归（6 个用例，含双引擎子场景）
 │   ├── test_final_audit.py      # 独立终审边界回归（5 个用例，含双引擎子场景）
 │   ├── test_formula_and_validation.py  # 公式求值/拦截、非法输入清洗、全部工作表合并与安全撤销回归（10 个用例）
-│   └── test_ui_smoke.py         # UI 冒烟测试（297 项断言，含 Bento 重排、遮挡、M3 动效、Material 控件与完整业务流程）
+│   ├── test_worksheet_split.py  # 整表选择、输出保护、公式与取消
+│   └── test_ui_smoke.py         # UI 冒烟测试（362 项断言，含 Bento 重排、遮挡、M3 动效、Material 控件与完整业务流程）
 ├── build/                       # PyInstaller 分析缓存与中间文件（自动生成）
 ├── dist/                        # onedir 打包产物目录（PrismSheet/PrismSheet.exe 及运行依赖）
 └── docs/
@@ -101,7 +102,7 @@ flowchart TB
     subgraph UI["ui/ 界面层（主线程）"]
         MW["MainWindow<br/>关闭前等待全部线程退出"]
         MT["MergeTab<br/>多表合并"]
-        ST["SplitTab<br/>按列拆分"]
+        ST["SplitTab<br/>表格拆分"]
         RT["RenameTab<br/>批量重命名"]
         TH["theme.py<br/>语义令牌 / MaterialStyle / 双主题 QSS"]
         BG["BentoCard + BentoGrid<br/>显式坐标 / 双栏与单列重排"]
@@ -172,7 +173,9 @@ sequenceDiagram
 
 ```mermaid
 flowchart LR
-    A["拖入/选择文件"] --> B["SheetScanWorker<br/>chain=True"]
+    A["拖入/选择文件"] -->|按列值| B["SheetScanWorker<br/>chain=True"]
+    A -->|按工作表| W["WorksheetScanWorker"]
+    W --> S["勾选工作表并显示数量"] --> F
     B --> C["填充 Sheet 下拉框"]
     C --> D["ColumnScanWorker<br/>chain=True"]
     D --> E["填充拆分依据列下拉框"]
@@ -183,6 +186,10 @@ flowchart LR
     I["切换 Sheet / 改表头行"] --> D
     J["令牌校验<br/>_sheet_scan_token / _column_scan_token"] -.-> C & E
 ```
+
+整表模式使用 `MODE_WORKSHEETS`，与按列分组后写入一个工作簿的 `MODE_SHEETS` 分开。切换依据重新扫描，使旧请求失效并刷新网格。扫描使用只读 openpyxl 或按需加载的 xlrd，排除图表工作表，保留隐藏状态。界面将原始表名放入 `SplitOptions.selected_sheets`。核心层传入 `None` 时自动选择可见非空表，显式空列表、重复或已消失的表名会报错。
+
+整表导出按选中顺序处理，逐表调用 `inspect_and_resolve_sheet`，通过缓存值和求值覆盖表写出静态结果。现代格式加载源工作簿，遍历已有单元格，按目标工作簿缓存样式，保留合并范围与常用视图。旧版格式仅复制数据。每个目标工作簿只有一张可见表。所有文件生成成功后才进入独立文件的统一发布流程。整表行数统计包含标题行，仅统计有值的行。
 
 > 令牌机制：每次扫描自增 token，回调里比对，**过期的扫描结果与错误弹窗直接丢弃**，
 > 避免用户快速切换文件时旧结果覆盖新结果、旧失败打断新文件；当前任务的失败仍正常提示。
@@ -614,7 +621,7 @@ apply_theme(app, "constructivist")     # Material 3 深色 Bento（兼容别名 
 | 页面 | 宽屏布局（12 列） | 窄屏阅读顺序 |
 | --- | --- | --- |
 | 合并 | 文件 7 列并跨两行；方式/样式校验各占右侧 5 列；输出占 12 列 | 文件 → 方式 → 样式校验 → 输出 |
-| 拆分 | 源文件 12 列；工作表与拆分列 6 列 + 拆分方式与校验 6 列；输出占 12 列 | 源文件 → 工作表与列 → 方式校验 → 输出 |
+| 拆分 | 源文件 12 列；拆分依据与选表 6 列 + 拆分方式与校验 6 列；输出占 12 列 | 源文件 → 拆分依据 → 方式校验 → 输出 |
 | 重命名 | 文件 5 列 + 规则 7 列；安全预览 12 列 | 文件 → 规则 → 安全预览 |
 
 网格内容宽度小于 960px 时切换单列。默认 `1240×860` 下三页、两套主题均无需页级滚动；
