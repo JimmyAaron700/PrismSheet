@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 
 from .compare_tab import CompareTab
+from .clean_tab import CleanTab
 from .merge_tab import MergeTab
 from .page import WorkspacePage
 from .rename_tab import RenameTab
@@ -23,6 +24,7 @@ PAGES = (
     PageSpec("split", "表格拆分", SplitTab, "按列值分组 / 按工作表拆成独立文件", 2),
     PageSpec("rename", "批量重命名", RenameTab, "前缀/后缀/替换/大小写/序号/实时预览/安全撤销", 3),
     PageSpec("compare", "两表比对", CompareTab, "单列或组合键匹配 / 增删变更明细 / 重复键与空键排查", 4),
+    PageSpec("clean", "数据整理", CleanTab, "按列清理空格与换行 / 删除空行列 / 文本转数字 / 统一日期", 5),
 )
 
 

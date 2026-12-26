@@ -586,13 +586,13 @@ def _check_not_encrypted(path) -> None:
         )
 
 
-def _open_xls(path):
+def _open_xls(path, *, formatting_info=False):
     """用 xlrd 打开旧版 ``.xls``；格式不符或加密时给出中文原因。"""
     import xlrd
 
     _check_not_encrypted(path)
     try:
-        return xlrd.open_workbook(str(path), on_demand=True)
+        return xlrd.open_workbook(str(path), on_demand=True, formatting_info=formatting_info)
     except Exception as exc:  # xlrd 抛出的异常类型不固定，统一翻译
         if "encrypted" in str(exc).lower():
             raise ExcelFileError(
