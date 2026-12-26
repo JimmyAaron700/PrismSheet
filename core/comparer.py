@@ -4,17 +4,14 @@ from __future__ import annotations
 import os
 from contextlib import closing
 from dataclasses import dataclass
-from typing import Any
 
-import openpyxl
-import xlrd
 from openpyxl.cell import WriteOnlyCell
 from openpyxl.styles import Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 from .common import (
-    PrismSheetError, Reporter, _open_xls, atomic_output, ensure_dir, io_guard,
-    is_xls_file, read_header_row, resolve_output_path, stream_workbook, xlsx_input,
+    PrismSheetError, Reporter, atomic_output, ensure_dir, io_guard,
+    iter_table_rows, read_header_row, resolve_output_path, stream_workbook,
 )
 from .excel_guard import inspect_and_resolve_sheet, sanitize_cell_value
 
@@ -63,8 +60,8 @@ def _typed(value):
     return kind, value
 
 
-def headers(source: TableSource) -> tuple[str, ...]:
-    raw = read_header_row(source.path, source.sheet, source.header)
+def headers(source: TableSource, overrides=None) -> tuple[str, ...]:
+    raw = read_header_row(source.path, source.sheet, source.header, overrides)
     while raw and _blank(raw[-1]):
         raw.pop()
     if not raw or any(_blank(value) for value in raw):
@@ -73,31 +70,6 @@ def headers(source: TableSource) -> tuple[str, ...]:
     if len(names) != len(set(names)):
         raise PrismSheetError(f"「{source.sheet}」有重复列名，请先调整表头，避免误配")
     return names
-
-
-def _xls_value(cell, datemode):
-    if cell.ctype in (xlrd.XL_CELL_BLANK, xlrd.XL_CELL_EMPTY):
-        return None
-    if cell.ctype == xlrd.XL_CELL_DATE:
-        return xlrd.xldate_as_datetime(cell.value, datemode)
-    if cell.ctype == xlrd.XL_CELL_BOOLEAN:
-        return bool(cell.value)
-    return cell.value
-
-
-def _values(source):
-    if is_xls_file(source.path):
-        with _open_xls(source.path) as book:
-            sheet = book.sheet_by_name(source.sheet)
-            for r in range(source.header, sheet.nrows):
-                yield tuple(_xls_value(c, book.datemode) for c in sheet.row(r))
-    else:
-        with xlsx_input(source.path) as src, closing(openpyxl.load_workbook(
-            src, read_only=True, data_only=True, keep_links=False
-        )) as book:
-            sheet = book[source.sheet]
-            sheet.reset_dimensions()
-            yield from sheet.iter_rows(min_row=source.header + 1, values_only=True)
 
 
 @dataclass
@@ -111,20 +83,20 @@ class _Table:
 def _read(source, keys, reporter):
     reporter.check_cancel()
     reporter.info(f"读取 {os.path.basename(source.path)} · {source.sheet}")
-    names = headers(source)
+    audit = inspect_and_resolve_sheet(source.path, source.sheet, reporter=reporter)
+    names = headers(source, audit.overrides)
     if source.expected_columns is not None and names != source.expected_columns:
         raise PrismSheetError(f"「{source.sheet}」表头已变化，请重新选择文件")
     missing = [name for name in keys if name not in names]
     if missing:
         raise PrismSheetError(f"「{source.sheet}」缺少关键字段：{'、'.join(missing)}")
     positions = [names.index(name) for name in keys]
-    audit = inspect_and_resolve_sheet(source.path, source.sheet, reporter=reporter)
     fixes = {}
     for (row, col), value in audit.overrides.items():
         fixes.setdefault(row, {})[col - 1] = value
     table = _Table(names, [], {}, set())
     width = len(names)
-    with io_guard(source.path), closing(_values(source)) as rows:
+    with io_guard(source.path), closing(iter_table_rows(source.path, source.sheet, source.header + 1)) as rows:
         for number, values in enumerate(rows, source.header + 1):
             if number % 512 == 0:
                 reporter.check_cancel()
@@ -133,7 +105,8 @@ def _read(source, keys, reporter):
                 cells = list(values)
                 cells.extend([None] * (max(changes) + 1 - len(cells)))
                 for col, value in changes.items():
-                    cells[col] = value
+                    # Excel 保存的空字符串公式缓存读回时为 None。
+                    cells[col] = None if value == "" else value
                 values = tuple(cells)
             if any(v is not None for v in values[width:]):
                 raise PrismSheetError(f"「{source.sheet}」第 {number} 行数据超出表头范围，请补齐列名")
@@ -271,7 +244,7 @@ def compare_tables(options: CompareOptions, reporter: Reporter | None = None) ->
     directory = ensure_dir(options.output_dir)
     path = resolve_output_path(os.path.join(directory, "两表比对.xlsx"), [options.old.path, options.new.path])
     result = CompareResult(path)
-    with io_guard(path), atomic_output(path) as tmp, stream_workbook(tmp, reporter) as book:
+    with io_guard(path), atomic_output(path, allow_overwrite=False) as tmp, stream_workbook(tmp, reporter) as book:
         _write(book, options, old, new, fields, result, reporter)
         reporter.step(3, 4)
     reporter.step(4, 4)

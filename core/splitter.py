@@ -34,6 +34,7 @@ from .common import (
     Reporter,
     _open_xls,
     xlsx_input,
+    xls_cell_value,
     atomic_output,
     ensure_dir,
     format_sheet_name,
@@ -42,12 +43,14 @@ from .common import (
     load_workbook,
     normalize_header,
     normalize_key,
+    publish_output,
     read_sheet_names,
     resolve_output_path,
     sanitize_filename,
     save_workbook,
     stream_frames,
     stream_workbook,
+    utf16_length,
 )
 from .excel_guard import (
     FORMULA_EVALUATE_OR_BLOCK, SplitCache, inherit_vertical_merges,
@@ -65,6 +68,7 @@ from .style_utils import (
     copy_sheet_view,
     fill_broken_merges,
     last_non_empty_row,
+    raw_header_values,
 )
 
 MODE_FILES = "files"
@@ -82,7 +86,7 @@ def _group_filename(key: str, output_dir: str) -> str:
     extension = ".xlsx"
     max_length = FILENAME_MAX
     if os.name == "nt":
-        directory_length = len(os.path.abspath(output_dir))
+        directory_length = utf16_length(os.path.abspath(output_dir))
         available = (
             _WINDOWS_PATH_LIMIT
             - _UNIQUE_SUFFIX_RESERVE
@@ -213,10 +217,7 @@ def split_file(options: SplitOptions, reporter: Optional[Reporter] = None) -> Sp
                     target = _resolve_split_target(
                         path, [source], options.allow_overwrite, reporter, key, result.outputs
                     )
-                    if options.allow_overwrite:
-                        os.replace(tmp, target)
-                    else:
-                        os.rename(tmp, target)
+                    publish_output(tmp, target, options.allow_overwrite)
                     result.outputs.append(target)
             except Exception:
                 reporter.error(f"发布拆分结果失败，已有 {len(result.outputs)} 个文件写入 {options.output_dir}")
@@ -278,13 +279,7 @@ def _copy_xls_sheet(sheet, dst, datemode, reporter):
         for c, cell in enumerate(sheet.row(r)):
             if cell.ctype in (xlrd.XL_CELL_EMPTY, xlrd.XL_CELL_BLANK):
                 continue
-            value = cell.value
-            if cell.ctype == xlrd.XL_CELL_DATE:
-                value = xlrd.xldate_as_datetime(value, datemode)
-            elif cell.ctype == xlrd.XL_CELL_BOOLEAN:
-                value = bool(value)
-            elif cell.ctype == xlrd.XL_CELL_ERROR:
-                value = xlrd.error_text_from_code.get(value, "#VALUE!")
+            value, _ = sanitize_cell_value(xls_cell_value(cell, datemode))
             out = dst.cell(r + 1, c + 1, value)
             if cell.ctype == xlrd.XL_CELL_TEXT:
                 out.data_type = "s"
@@ -295,7 +290,6 @@ def _copy_xls_sheet(sheet, dst, datemode, reporter):
 
 def _copy_worksheet(src, dst, overrides, reporter):
     copy_sheet_view(src, dst)
-    dst.sheet_view.showGridLines = src.sheet_view.showGridLines
     copy_column_widths(src, dst)
     for row in src.row_dimensions:
         copy_row_height(src, dst, row, row)
@@ -346,8 +340,8 @@ def _split_worksheets(options, source, _sheet_name, reporter):
             result.warnings.extend(audit.warnings)
             target = os.path.join(options.output_dir, f"{index}.xlsx")
             with closing(Workbook()) as out:
-                dst = out.active
-                dst.title = name
+                out.remove(out.active)
+                dst = out.create_sheet(name)
                 if legacy:
                     rows = _copy_xls_sheet(book.sheet_by_name(name), dst, book.datemode, reporter)
                     book.unload_sheet(name)
@@ -458,7 +452,7 @@ def _split_fast(
 
         used_names: List[str] = []
         # 原子写出：中途失败/取消时不留下"缺 Sheet 的半成品"
-        with atomic_output(output) as tmp:
+        with atomic_output(output, allow_overwrite=options.allow_overwrite) as tmp:
             with io_guard(output):
                 with stream_workbook(tmp, reporter) as wb:
                     for index, (key, sub) in enumerate(groups, start=1):
@@ -481,7 +475,7 @@ def _split_fast(
 # 保真引擎（openpyxl）
 # --------------------------------------------------------------------------
 def _inherit_vertical_merge_keys(
-    ws, key_of_row: Dict[int, str], col: int, header_row: int, empty_label: str
+    ws, key_of_row: Dict[int, str], col: int, header_row: int, empty_label: str, overrides
 ) -> int:
     """保真引擎：拆分列的纵向合并区域覆盖的行，继承左上角单元格的键。"""
     inherited = 0
@@ -490,10 +484,11 @@ def _inherit_vertical_merge_keys(
             continue
         if rng.min_row <= header_row:
             continue  # 合并区域起始于标题/表头，不属于数据区
-        top_key = key_of_row.get(rng.min_row, empty_label)
+        anchor = (rng.min_row, rng.min_col)
+        top_key = normalize_key(overrides.get(anchor, ws.cell(*anchor).value), empty_label)
         if top_key == empty_label:
             continue  # 左上角本身为空，整块仍归入「未分类」
-        for row in range(rng.min_row + 1, rng.max_row + 1):
+        for row in range(rng.min_row, rng.max_row + 1):
             if key_of_row.get(row) == empty_label:
                 key_of_row[row] = top_key
                 inherited += 1
@@ -515,16 +510,8 @@ def _split_fidelity(
     try:
         src_ws = src_wb[sheet_name]
 
-        max_col = src_ws.max_column or 0
-        for (r, c) in overrides:
-            if r == header_row and c > max_col:
-                max_col = c
-        raw_header = [
-            overrides[(header_row, c)]
-            if (header_row, c) in overrides
-            else src_ws.cell(row=header_row, column=c).value
-            for c in range(1, max_col + 1)
-        ]
+        raw_header = raw_header_values(src_ws, header_row, overrides)
+        col_map = {c: c for c in range(1, len(raw_header) + 1)}
         headers = normalize_header(raw_header)
         if options.split_column not in headers:
             raise PrismSheetError(
@@ -546,7 +533,7 @@ def _split_fidelity(
             )
             row_keys[row] = normalize_key(raw_val, options.empty_label)
         inherited = _inherit_vertical_merge_keys(
-            src_ws, row_keys, split_col_index, header_row, options.empty_label
+            src_ws, row_keys, split_col_index, header_row, options.empty_label, overrides
         )
         if inherited:
             reporter.info(f"拆分列存在纵向合并单元格：已为 {inherited} 行继承合并区域的值")
@@ -570,13 +557,14 @@ def _split_fidelity(
 
                 dst_wb = Workbook()
                 try:
-                    dst_ws = dst_wb.active
-                    dst_ws.title = format_sheet_name(key)
+                    dst_wb.remove(dst_wb.active)
+                    dst_ws = dst_wb.create_sheet(format_sheet_name(key))
                     _build_child_sheet(
                         src_ws,
                         dst_ws,
                         rows,
                         header_row,
+                        col_map,
                         overrides=overrides,
                         sanitized_counter=sanitized_counter,
                     )
@@ -611,6 +599,7 @@ def _split_fidelity(
                     dst_ws,
                     rows,
                     header_row,
+                    col_map,
                     overrides=overrides,
                     sanitized_counter=sanitized_counter,
                 )
@@ -619,7 +608,7 @@ def _split_fidelity(
                 reporter.info(f"[{index}/{total}] Sheet「{sheet}」← {len(rows)} 行")
                 reporter.step(index, total)
 
-            save_workbook(batch_wb, output)
+            save_workbook(batch_wb, output, reporter=reporter, allow_overwrite=options.allow_overwrite)
             result.outputs.append(output)
 
         if sanitized_counter[0]:
@@ -644,6 +633,7 @@ def _build_child_sheet(
     dst_ws,
     rows: List[int],
     header_row: int,
+    col_map: Dict[int, int],
     overrides: Optional[Dict[Tuple[int, int], Any]] = None,
     sanitized_counter: Optional[List[int]] = None,
 ) -> None:
@@ -655,6 +645,7 @@ def _build_child_sheet(
         1,
         header_row,
         1,
+        col_map,
         overrides=overrides,
         sanitized_counter=sanitized_counter,
     )
@@ -668,6 +659,7 @@ def _build_child_sheet(
         dst_ws,
         rows,
         header_row + 1,
+        col_map,
         overrides=overrides,
         sanitized_counter=sanitized_counter,
     )

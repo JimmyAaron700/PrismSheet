@@ -21,7 +21,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 
 import pandas as pd
 from openpyxl import Workbook
@@ -51,6 +51,7 @@ from .excel_guard import (
     inspect_and_resolve_sheet,
 )
 from .style_utils import (
+    raw_header_values,
     copy_cell_style,
     copy_column_widths,
     copy_merged_ranges,
@@ -265,7 +266,7 @@ def _merge_single_fast(
     reporter.info("正在按列名逐行写入…")
     columns = list(dict.fromkeys(name for df in frames for name in df.columns))
     frames.reverse()
-    with atomic_output(output) as tmp, io_guard(output), stream_workbook(tmp, reporter) as wb:
+    with atomic_output(output, allow_overwrite=options.allow_overwrite) as tmp, io_guard(output), stream_workbook(tmp, reporter) as wb:
         rows = stream_frames(
             wb, format_sheet_name(options.output_sheet_name), columns,
             (frames.pop() for _ in range(len(frames))), reporter,
@@ -289,7 +290,7 @@ def _merge_multi_fast(
     rows = 0
 
     # 原子写出：循环中途失败或被取消时，临时文件会被清理，不留下"缺 Sheet 的半成品"
-    with atomic_output(output) as tmp:
+    with atomic_output(output, allow_overwrite=options.allow_overwrite) as tmp:
         with io_guard(output):
             with stream_workbook(tmp, reporter) as writer:
                 for index, path in enumerate(files, start=1):
@@ -371,7 +372,7 @@ def _merge_multi_fast(
 # 保真引擎（openpyxl）
 # --------------------------------------------------------------------------
 def _pick_sheet(wb, sheet_index: int, path: str, reporter: Reporter):
-    names = wb.sheetnames
+    names = [ws.title for ws in wb.worksheets]
     if not names:
         raise ExcelFileError(f"{os.path.basename(path)}：工作簿中没有任何工作表")
     if not 0 <= sheet_index < len(names):
@@ -388,28 +389,13 @@ def _pick_sheet(wb, sheet_index: int, path: str, reporter: Reporter):
 
 
 def _iter_target_sheets(wb, options: MergeOptions, path: str, reporter: Reporter):
-    names = wb.sheetnames
+    names = [ws.title for ws in wb.worksheets]
     if not names:
         raise ExcelFileError(f"{os.path.basename(path)}：工作簿中没有任何工作表")
     if options.merge_all_sheets:
         return [(name, wb[name]) for name in names]
     ws = _pick_sheet(wb, options.sheet_index, path, reporter)
     return [(ws.title, ws)]
-
-
-def _raw_header_values(ws, header_row: int, overrides: Optional[Dict[Tuple[int, int], Any]]) -> List[Any]:
-    max_col = ws.max_column or 0
-    if overrides:
-        for (r, c) in overrides:
-            if r == header_row and c > max_col:
-                max_col = c
-    raw = []
-    for c in range(1, max_col + 1):
-        if overrides and (header_row, c) in overrides:
-            raw.append(overrides[(header_row, c)])
-        else:
-            raw.append(ws.cell(row=header_row, column=c).value)
-    return raw
 
 
 def _build_col_map(ws, dst_ws, header_row, target_index, source_col, path, reporter, names):
@@ -518,7 +504,7 @@ def _merge_single_fidelity(
                         reporter.warn(f"{os.path.basename(path)}{sheet_tag}：完全空白或没有数据行，已跳过")
                         continue
 
-                    names = normalize_header(_raw_header_values(ws, header_row, overrides))
+                    names = normalize_header(raw_header_values(ws, header_row, overrides))
                     if options.add_source_column and options.source_column_name in names:
                         raise PrismSheetError(
                             f"来源列名称「{options.source_column_name}」与 "
@@ -526,8 +512,8 @@ def _merge_single_fidelity(
                         )
                     if dst_wb is None:
                         dst_wb = Workbook()
-                        dst_ws = dst_wb.active
-                        dst_ws.title = format_sheet_name(options.output_sheet_name)
+                        dst_wb.remove(dst_wb.active)
+                        dst_ws = dst_wb.create_sheet(format_sheet_name(options.output_sheet_name))
 
                         target_index = {name: idx + 1 for idx, name in enumerate(names)}
                         if len(names) + int(options.add_source_column) > 16384:
@@ -596,7 +582,7 @@ def _merge_single_fidelity(
             raise ExcelFileError("没有可合并的有效数据行")
         if sanitized_counter[0]:
             reporter.warn(f"已自动清理 {sanitized_counter[0]} 处表格非法控制字符、超长文本或无限大数值")
-        save_workbook(dst_wb, output)
+        save_workbook(dst_wb, output, reporter=reporter, allow_overwrite=options.allow_overwrite)
     finally:
         if dst_wb is not None:
             dst_wb.close()
@@ -706,7 +692,7 @@ def _merge_multi_fidelity(
 
         if sanitized_counter[0]:
             reporter.warn(f"已自动清理 {sanitized_counter[0]} 处表格非法控制字符、超长文本或无限大数值")
-        save_workbook(dst_wb, output)
+        save_workbook(dst_wb, output, reporter=reporter, allow_overwrite=options.allow_overwrite)
     finally:
         dst_wb.close()
 

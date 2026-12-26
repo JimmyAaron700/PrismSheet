@@ -583,7 +583,9 @@ class RenameTab(WorkspacePage):
         self._log(f"已撤销上次重命名：{result.describe()}", "success")
         self._last_executed_items = []
         self.btn_undo.setEnabled(False)
-        restored = [it.target_path for it in undo_plan if os.path.exists(it.target_path)]
+        # 撤销只更新仍在列表中的路径，保留未改名项、后来添加的项和当前顺序。
+        mapping = {os.path.normcase(it.path): it.target_path for it in undo_plan}
+        restored = [mapping.get(os.path.normcase(path), path) for path in self.file_panel.files()]
         self.file_panel.set_files(restored)
         self._live_timer.stop()
         self._invalidate_plan("已撤销上次重命名并刷新文件列表")

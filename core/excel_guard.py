@@ -17,14 +17,15 @@ import os
 import re
 import zipfile
 import xml.etree.ElementTree as ET
-from contextlib import closing
 from dataclasses import dataclass, field
 from threading import Lock
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import openpyxl
 import pandas as pd
+from openpyxl.styles.numbers import is_date_format, is_timedelta_format
 from openpyxl.utils import column_index_from_string, get_column_letter
+from openpyxl.utils.datetime import from_excel
 
 from .common import (
     EMPTY_KEY_LABEL,
@@ -36,10 +37,11 @@ from .common import (
     normalize_header,
     normalize_key,
     read_dataframe,
+    read_preview_rows,
     xlsx_input,
 )
-from .formula_engine import EXCEL_ERROR_CODES, ExcelErrorValue, evaluate_workbook_formulas
-from .sheet_scan import _local, _sheet_part, scan_structure
+from .formula_engine import ExcelErrorValue, evaluate_workbook_formulas
+from .sheet_scan import _local, scan_structure, worksheet_parts
 
 FORMULA_EVALUATE_OR_BLOCK = "evaluate_or_block"
 FORMULA_EVALUATE_OR_WARN = "evaluate_or_warn"
@@ -158,13 +160,9 @@ class _XmlScan:
 def _scan_xlsx_formulas(path, sheet_name: Optional[str], sheet_index: int = 0) -> Tuple[str, _XmlScan]:
     scan = _XmlScan()
     with xlsx_input(path) as source, zipfile.ZipFile(source) as archive:
-        # 解析真实 sheet 名称
-        wb_xml = ET.fromstring(archive.read("xl/workbook.xml"))
-        sheets = [el for el in wb_xml.iter() if _local(el.tag) == "sheet"]
-        names = [{_local(k): v for k, v in el.attrib.items()}.get("name", "") for el in sheets]
-        actual = _resolve_sheet(names, sheet_name if sheet_name not in (None, "") else sheet_index)
-        part = _sheet_part(archive, actual, sheet_index)
-
+        parts = worksheet_parts(archive)
+        actual = _resolve_sheet(list(parts), sheet_name or sheet_index)
+        part = parts[actual]
         with archive.open(part) as stream:
             row_num = 0
             sheet_data = None
@@ -314,8 +312,8 @@ def inspect_and_resolve_sheet(
         return report
     except ExcelFileError:
         raise
-    except Exception:  # noqa: BLE001
-        return report
+    except Exception as exc:
+        raise ExcelFileError(f"{fname} 工作表公式检查失败：{exc}") from exc
 
     report.formula_count = scan.formula_count
     report.cached_formula_count = scan.cached_count
@@ -348,6 +346,14 @@ def inspect_and_resolve_sheet(
                 if isinstance(val, ExcelErrorValue):
                     report.error_cells.append((coord, val.code))
                 else:
+                    # 与 openpyxl 读取 Excel 已缓存的日期、时间和时长公式保持一致。
+                    fmt = wb_f[actual_sheet].cell(r, c).number_format
+                    if type(val) in (int, float) and is_date_format(fmt):
+                        try:
+                            val = from_excel(val, wb_f.epoch, timedelta=is_timedelta_format(fmt))
+                        except (OverflowError, ValueError):
+                            report.error_cells.append((coord, "#NUM!"))
+                            continue
                     report.overrides[(r, c)] = val
                     report.evaluated_formula_count += 1
             report.unresolved_formulas.extend(unresolved)
@@ -391,46 +397,18 @@ def detect_header_row(
             f"{os.path.basename(str(path))} 已加密或受密码保护，请先在 Excel/WPS 中解除密码后再处理"
         )
 
-    rows: List[List[Any]] = []
-    wide_title_rows: set = set()
-
-    if is_xls_file(path):
-        book = _open_xls(path)
-        try:
-            actual = _resolve_sheet(book.sheet_names(), sheet_name)
-            sheet = book.sheet_by_name(actual)
-            limit = min(sheet.nrows, max_scan_rows)
-            for r in range(limit):
-                rows.append(list(sheet.row_values(r)))
-        finally:
-            book.release_resources()
-        try:
-            struct = scan_structure(path, actual)
-            for r1, _r2, c1, c2 in struct.merged:
-                if c2 - c1 >= 2 and r1 <= max_scan_rows:
-                    wide_title_rows.add(r1)
-        except Exception:  # noqa: BLE001
-            pass
-    else:
-        with xlsx_input(path) as source, closing(
-            openpyxl.load_workbook(source, read_only=True, data_only=True)
-        ) as wb:
-            actual = _resolve_sheet(list(wb.sheetnames), sheet_name)
-            ws = wb[actual]
-            reset = getattr(ws, "reset_dimensions", None)
-            if callable(reset):
-                reset()
-            for r_idx, row in enumerate(
-                ws.iter_rows(min_row=1, max_row=max_scan_rows, values_only=True), start=1
-            ):
-                rows.append(list(row))
-        try:
-            struct = scan_structure(path, actual)
-            for r1, _r2, c1, c2 in struct.merged:
-                if c2 - c1 >= 2 and r1 <= max_scan_rows:
-                    wide_title_rows.add(r1)
-        except Exception:  # noqa: BLE001
-            pass
+    rows = read_preview_rows(path, sheet_name, 1, max_scan_rows)
+    wide_title_rows = set()
+    try:
+        if isinstance(sheet_name, int):
+            struct = scan_structure(path, sheet_index=sheet_name)
+        else:
+            struct = scan_structure(path, sheet_name or None)
+        for r1, _r2, c1, c2 in struct.merged:
+            if c2 - c1 >= 2 and r1 <= max_scan_rows:
+                wide_title_rows.add(r1)
+    except Exception:
+        pass  # 标题区域探测失败时仍可根据行内容评分
 
     if not rows:
         return 1, []
@@ -539,18 +517,21 @@ def inherit_vertical_merges(
         return df, 0
 
     result = df.copy(deep=False)
-    result[column] = df[column].copy()
+    result[column] = df[column].astype(object, copy=True)
     filled = 0
-    for top, bottom, _min_col, _max_col in vertical:
+    for top, bottom, left, _max_col in vertical:
         if top <= header_row:
             continue  # 合并区域起始于标题/表头，不属于数据区
         top_idx = top - first
-        if top_idx < 0 or top_idx >= len(df) or blank_mask.iloc[top_idx]:
+        if not 0 <= top_idx < len(df):
+            continue
+        anchor = df.iat[top_idx, left - 1]
+        if normalize_key(anchor, empty_label) == empty_label:
             continue  # 左上角本身为空，或不在数据区
-        for row in range(top + 1, bottom + 1):
+        for row in range(top, min(bottom, last) + 1):
             idx = row - first
             if 0 <= idx < len(df) and bool(blank_mask.iloc[idx]):
-                result.iat[idx, col_pos] = df.iat[top_idx, col_pos]
+                result.iat[idx, col_pos] = anchor
                 blank_mask.iloc[idx] = False
                 filled += 1
 

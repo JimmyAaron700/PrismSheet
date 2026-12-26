@@ -57,7 +57,7 @@ def copy_cell(
         sanitized_counter[0] += 1
 
     dst.value = cleaned
-    if isinstance(cleaned, str) and cleaned.startswith("="):
+    if isinstance(cleaned, str) and (has_override or src.data_type != "e"):
         dst.data_type = "s"
     copy_cell_style(src, dst)
     return True
@@ -75,6 +75,25 @@ def copy_row_height(src_ws, dst_ws, src_row: int, dst_row: int) -> None:
         dst_ws.row_dimensions[dst_row].height = dim.height
     if dim.hidden:
         dst_ws.row_dimensions[dst_row].hidden = True
+
+
+def content_width(ws, overrides=None) -> int:
+    """按有效值和合并区域确定宽度，避免最右侧残留格式撑满 16384 列。"""
+    width = max((c for (_, c), cell in ws._cells.items() if cell.value is not None), default=0)
+    if overrides:
+        width = max(width, max(c for _, c in overrides))
+    return max(width, max((rng.max_col for rng in ws.merged_cells.ranges), default=0))
+
+
+def raw_header_values(ws, header_row: int, overrides: Optional[Dict[Tuple[int, int], Any]]) -> List[Any]:
+    max_col = content_width(ws, overrides)
+    raw = []
+    for c in range(1, max_col + 1):
+        if overrides and (header_row, c) in overrides:
+            raw.append(overrides[(header_row, c)])
+        else:
+            raw.append(ws.cell(row=header_row, column=c).value)
+    return raw
 
 
 def copy_row(
@@ -95,13 +114,14 @@ def copy_row(
 
     written = 0
     for src_col, dst_col in col_map.items():
-        try:
-            src_cell = src_ws.cell(row=src_row, column=src_col)
-        except (ValueError, IndexError):
-            continue
-        dst_cell = dst_ws.cell(row=dst_row, column=dst_col)
         key = (src_row, src_col)
         has_ovr = bool(overrides and key in overrides)
+        src_cell = src_ws._cells.get(key)
+        if src_cell is None:
+            if not has_ovr:
+                continue
+            src_cell = src_ws.cell(row=src_row, column=src_col)
+        dst_cell = dst_ws.cell(row=dst_row, column=dst_col)
         ovr_val = overrides[key] if has_ovr else None
         if copy_cell(src_cell, dst_cell, ovr_val, has_ovr, sanitized_counter):
             written += 1
@@ -126,6 +146,8 @@ def copy_rows(
     """
     if src_end < src_start:
         return 0
+    if col_map is None:
+        col_map = {c: c for c in range(1, content_width(src_ws, overrides) + 1)}
     rows = 0
     for offset, src_row in enumerate(range(src_start, src_end + 1)):
         copy_row(
@@ -151,6 +173,8 @@ def copy_rows_by_index(
     sanitized_counter: Optional[List[int]] = None,
 ) -> Dict[int, int]:
     """拷贝**不连续**的源行列表（拆分场景），返回 ``{源行号: 目标行号}``。"""
+    if col_map is None:
+        col_map = {c: c for c in range(1, content_width(src_ws, overrides) + 1)}
     row_map: Dict[int, int] = {}
     for offset, src_row in enumerate(src_rows):
         dst_row = dst_start + offset
@@ -290,7 +314,7 @@ def copy_sheet_view(src_ws, dst_ws) -> None:
     except (AttributeError, ValueError):
         pass
     try:
-        dst_ws.sheet_view.showGridLines = bool(src_ws.sheet_view.showGridLines)
+        dst_ws.sheet_view.showGridLines = src_ws.sheet_view.showGridLines
     except (AttributeError, ValueError):
         pass
     try:
@@ -350,8 +374,9 @@ def fill_broken_merges(
             if isinstance(cell, MergedCell) or cell.value not in (None, ""):
                 continue
             cell.value = value
-            if isinstance(value, str) and value.startswith("="):
+            if isinstance(value, str) and source.data_type != "e":
                 cell.data_type = "s"
+            copy_cell_style(source, cell)
             filled += 1
     return filled
 

@@ -75,6 +75,7 @@ class SplitTab(WorkspacePage):
         self._output_touched = False
         self._sheet_scan_token = 0
         self._column_scan_token = 0
+        self._columns_pending = False
         self._detect_token = 0
         self._preview_token = 0
         self._cache = SplitCache()
@@ -364,7 +365,8 @@ class SplitTab(WorkspacePage):
 
     def _on_file_changed(self, path: str) -> None:
         self.sheet_list.clear()
-        self.btn_run.setEnabled(not self._busy and not self.by_sheet)
+        self._columns_pending = False
+        self.btn_run.setEnabled(False)
         self.sheet_combo.clear()
         self.column_combo.clear()
         self.sheet_combo.setEnabled(False)
@@ -437,11 +439,9 @@ class SplitTab(WorkspacePage):
         self.sheet_combo.blockSignals(False)
         self.file_badge.setText(f"共 {len(names)} 个工作表" if names else "无可用工作表")
 
-        if self._busy:
-            return
-        self.sheet_combo.setEnabled(bool(names))
-        self.btn_rescan.setEnabled(bool(names))
-        self.btn_detect_header.setEnabled(bool(names))
+        self.sheet_combo.setEnabled(bool(names) and not self._busy)
+        self.btn_rescan.setEnabled(bool(names) and not self._busy)
+        self.btn_detect_header.setEnabled(bool(names) and not self._busy)
         if names:
             self._scan_columns()
 
@@ -488,22 +488,32 @@ class SplitTab(WorkspacePage):
         sheet = self.sheet_combo.currentText()
         if not path or not sheet:
             return
+        self._columns_pending = True
+        self.column_combo.setEnabled(False)
+        self.btn_run.setEnabled(False)
+        self._set_preview_pill("正在读取表头…")
         self._column_scan_token += 1
         token = self._column_scan_token
         worker = ColumnScanWorker(path, sheet, self.header_spin.value())
         self.scan_runner.start(
             worker,
             on_success=lambda result, t=token: self._on_columns_loaded(result, t),
-            on_failed=lambda message, t=token: self._on_scan_failed(
-                message, t, self._column_scan_token
-            ),
+            on_failed=lambda message, t=token: self._on_columns_failed(message, t),
             chain=True,
         )
+
+    def _on_columns_failed(self, message, token):
+        if token == self._column_scan_token:
+            self._on_columns_loaded([], token)
+            self._on_scan_failed(message, token, self._column_scan_token)
 
     def _on_columns_loaded(self, result: object, token: int = 0) -> None:
         if token and token != self._column_scan_token:
             return
 
+        self._columns_pending = False
+        self._preview_token += 1
+        self._preview_timer.stop()
         columns: List[str] = list(result or [])
         current = self.column_combo.currentText()
         self.column_combo.blockSignals(True)
@@ -516,8 +526,8 @@ class SplitTab(WorkspacePage):
         self.column_combo.blockSignals(False)
         self._column_completer.setModel(self.column_combo.model())
 
-        if not self._busy:
-            self.column_combo.setEnabled(bool(columns))
+        self.column_combo.setEnabled(bool(columns) and not self._busy)
+        self.btn_run.setEnabled(bool(columns) and not self._busy)
         if columns:
             self._schedule_split_preview()
         else:
@@ -526,6 +536,8 @@ class SplitTab(WorkspacePage):
     def _schedule_split_preview(self, *_args) -> None:
         self._preview_token += 1
         self._preview_timer.stop()
+        if self._columns_pending or self.by_sheet:
+            return
         path = self.file_picker.file_path
         sheet = self.sheet_combo.currentText()
         col = self.column_combo.currentText().strip()
@@ -660,6 +672,9 @@ class SplitTab(WorkspacePage):
             return SplitOptions(source_path=source, mode=MODE_WORKSHEETS,
                                 selected_sheets=selected, output_dir=self.dir_edit.text().strip(),
                                 formula_policy=self.formula_combo.currentData())
+        if self._columns_pending or not self.column_combo.count():
+            QMessageBox.warning(self, "提示", "尚未读取到列名，请等待扫描完成或重新读取")
+            return None
         if not self.sheet_combo.currentText():
             QMessageBox.warning(self, "提示", "未读取到工作表，请检查文件")
             return None
@@ -771,7 +786,9 @@ class SplitTab(WorkspacePage):
         if not busy:
             has_sheets = self.sheet_combo.count() > 0
             self.sheet_combo.setEnabled(has_sheets)
-            self.column_combo.setEnabled(self.column_combo.count() > 0)
+            ready = self.column_combo.count() > 0 and not self._columns_pending
+            self.column_combo.setEnabled(ready)
+            self.btn_run.setEnabled(ready)
             self.btn_rescan.setEnabled(has_sheets)
             self.btn_detect_header.setEnabled(has_sheets)
             self._sync_mode()

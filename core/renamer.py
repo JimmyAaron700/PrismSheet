@@ -2,11 +2,11 @@
 """core.renamer —— 模块三：批量重命名。
 
 安全设计（对应需求的"强制要求"）：
-* :func:`build_plan` 只做**纯计算**，产出"原名 → 新名 → 状态"计划，绝不碰磁盘；
+* :func:`build_plan` 只做**纯计算**，产出"原名 → 新名 → 状态"计划，只读取文件状态；
 * 重名冲突（组内撞名、撞上磁盘上不在计划内的文件、撞上不会被改名的文件）
   一律标记 ``conflict``，UI 层据此标红并**阻止执行**，严禁静默覆盖；
 * :func:`execute_plan` 采用**两阶段重命名**（先全部改成临时名，再改成目标名），
-  因此 ``A→B、B→A`` 这类互换也不会互相覆盖；任何一步失败都会整体回滚。
+  因此 ``A→B、B→A`` 这类互换也不会互相覆盖；发生异常时尝试整体回滚，无法安全恢复时报告文件位置。
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ from .common import (
     Reporter,
     has_illegal_filename_chars,
     is_reserved_filename,
+    utf16_length,
 )
 
 STATUS_OK = "ok"
@@ -264,10 +265,10 @@ def build_plan(
         elif is_reserved_filename(new_stem):
             item.status = STATUS_ERROR
             item.message = f"「{new_stem}」是 Windows 保留名"
-        elif len(new_name) > 255:
+        elif utf16_length(new_name) > 255:
             item.status = STATUS_ERROR
             item.message = "新文件名超过 255 字符"
-        elif os.name == "nt" and len(os.path.abspath(item.target_path)) > 259:
+        elif os.name == "nt" and utf16_length(os.path.abspath(item.target_path)) > 259:
             item.status = STATUS_ERROR
             item.message = "目标完整路径超过 Windows 259 字符上限"
         elif new_name == old_name:
@@ -336,9 +337,14 @@ def execute_plan(
     if not targets:
         reporter.warn("没有需要执行的重命名项")
         return result
+    errors = [it for it in items if it.status == STATUS_ERROR]
+    if errors:
+        raise PrismSheetError(f"存在 {len(errors)} 个规则错误，已阻止执行：{errors[0].message}")
 
     # 执行前再校验一次磁盘状态（预览到执行之间文件可能被其它程序创建/改名）
     source_keys = {os.path.normcase(os.path.abspath(it.path)) for it in targets}
+    if len(source_keys) != len(targets):
+        raise PrismSheetError("源文件重复，已阻止执行")
     seen: Dict[str, str] = {}
     for item in targets:
         key = os.path.normcase(os.path.abspath(item.target_path))
@@ -365,8 +371,7 @@ def execute_plan(
             if item.identity is not None and item.identity != identity:
                 raise PrismSheetError(f"文件已被替换或修改，请重新预览：{item.path}")
             item.identity = identity
-            ext = os.path.splitext(item.old_name)[1]
-            temp = os.path.join(item.directory, f".prismsheet_tmp_{uuid.uuid4().hex}{ext}")
+            temp = os.path.join(item.directory, f".prismsheet_tmp_{uuid.uuid4().hex}")
             os.rename(item.path, temp)
             records.append({"item": item, "orig": item.path, "temp": temp, "cur": temp})
             reporter.info(f"[{index}/{total}] 暂存 {item.old_name}")
@@ -377,6 +382,8 @@ def execute_plan(
             reporter.check_cancel()
             item = rec["item"]
             final = item.target_path
+            if _identity(rec["cur"]) != item.identity:
+                raise PrismSheetError(f"暂存文件已被替换或修改：{rec['cur']}")
             if os.path.exists(final):
                 raise PrismSheetError(f"目标文件已存在，已中止并回滚：{final}")
             os.rename(rec["cur"], final)
@@ -405,19 +412,32 @@ def _rollback(records: List[Dict[str, str]], reporter: Reporter) -> None:
 
     reporter.warn("发生异常，正在回滚已改名的文件…")
 
+    def matches(rec):
+        try:
+            return _identity(rec["cur"]) == rec["item"].identity
+        except OSError:
+            return False
+
     for rec in reversed(records):
         cur, temp = rec["cur"], rec["temp"]
-        if cur != temp and os.path.exists(cur):
+        if cur != temp and matches(rec) and not os.path.lexists(temp):
             try:
                 os.rename(cur, temp)
                 rec["cur"] = temp
             except OSError:
                 pass
 
+    failures = []
     for rec in reversed(records):
         cur, orig = rec["cur"], rec["orig"]
-        if os.path.exists(cur) and not os.path.exists(orig):
+        if matches(rec) and not os.path.lexists(orig):
             try:
                 os.rename(cur, orig)
+                continue
             except OSError:
-                reporter.error(f"回滚失败，请手动检查：{cur}")
+                pass
+        detail = f"原路径：{orig}，最后记录位置：{cur}"
+        reporter.error(f"回滚失败，请手动检查。{detail}")
+        failures.append(detail)
+    if failures:
+        raise PrismSheetError(f"有 {len(failures)} 个文件未能安全还原，请检查日志。{failures[0]}")

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import math
-from decimal import Decimal, ROUND_HALF_UP, localcontext
+from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP, ROUND_UP, localcontext
 import re
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
@@ -484,8 +484,10 @@ def _compare_values(a: Any, b: Any) -> int:
         a = "" if isinstance(b, str) else 0
     if b is None:
         b = "" if isinstance(a, str) else 0
-    if isinstance(a, bool) and isinstance(b, bool):
-        return (1 if a else 0) - (1 if b else 0)
+    if isinstance(a, bool) or isinstance(b, bool):
+        if isinstance(a, bool) and isinstance(b, bool):
+            return int(a) - int(b)
+        return 1 if isinstance(a, bool) else -1
     if isinstance(a, (int, float)) and not isinstance(a, bool) and isinstance(b, (int, float)) and not isinstance(b, bool):
         return -1 if a < b else (1 if a > b else 0)
     if isinstance(a, (_dt.date, _dt.datetime)) and isinstance(b, (_dt.date, _dt.datetime)):
@@ -522,6 +524,8 @@ def _wildcard_to_regex(pattern: str) -> re.Pattern:
 
 
 def _matches_criteria(value: Any, criteria: Any) -> bool:
+    if _is_err(criteria):
+        raise _CellErrorSignal(criteria)
     if criteria is None:
         return value is None or value == ""
     if isinstance(criteria, (int, float, bool)):
@@ -529,6 +533,8 @@ def _matches_criteria(value: Any, criteria: Any) -> bool:
             return False
         if isinstance(criteria, bool):
             return isinstance(value, bool) and value == criteria
+        if isinstance(value, bool):
+            return False
         try:
             return _to_number(value) == float(criteria)
         except (ValueError, TypeError, _CellErrorSignal):
@@ -540,10 +546,21 @@ def _matches_criteria(value: Any, criteria: Any) -> bool:
             if rhs_raw == "" and op in ("=", "<>"):
                 blank = value is None or value == ""
                 return blank if op == "=" else not blank
+            if op in ("=", "<>") and any(c in rhs_raw for c in "*?~"):
+                match = isinstance(value, str) and bool(_wildcard_to_regex(rhs_raw).match(value))
+                return match if op == "=" else not match
             try:
                 rhs: Any = float(rhs_raw)
             except ValueError:
                 rhs = rhs_raw
+            else:
+                if op in ("=", "<>"):
+                    match = _matches_criteria(value, rhs)
+                    return match if op == "=" else not match
+                if isinstance(value, (str, bool)) or _is_err(value):
+                    return False
+                if isinstance(value, _dt.date):
+                    value = _to_number(value)
             if value is None and op in ("<", "<=", ">", ">="):
                 return False
             cmp_res = _compare_values(value, rhs)
@@ -556,11 +573,15 @@ def _matches_criteria(value: Any, criteria: Any) -> bool:
                 ">=": cmp_res >= 0,
             }[op]
     if any(c in text for c in ("*", "?", "~")):
-        if value is None:
-            return False
-        return bool(_wildcard_to_regex(text).match(_to_text(value)))
+        return isinstance(value, str) and bool(_wildcard_to_regex(text).match(value))
     if value is None:
         return text == ""
+    try:
+        number = float(text)
+    except ValueError:
+        pass
+    else:
+        return _matches_criteria(value, number)
     return _compare_values(value, text) == 0
 
 
@@ -577,6 +598,7 @@ class WorkbookEvaluator:
     def __init__(self, wb_formulas, wb_values) -> None:
         self.wb_formulas = wb_formulas
         self.wb_values = wb_values
+        self.sheet_names = {name.lower(): name for name in wb_formulas.sheetnames}
         self.cache: Dict[Tuple[str, int, int], Any] = {}
         self.visiting: Set[Tuple[str, int, int]] = set()
         self.steps = 0
@@ -587,6 +609,7 @@ class WorkbookEvaluator:
             raise FormulaEvalError("公式计算步数超过安全上限")
 
     def evaluate_cell(self, sheet_name: str, row: int, col: int, depth: int = 0) -> Any:
+        sheet_name = self.sheet_names.get(sheet_name.lower(), sheet_name)
         if depth > MAX_DEPTH:
             raise FormulaEvalError("公式嵌套深度超过安全上限")
         key = (sheet_name, row, col)
@@ -601,7 +624,9 @@ class WorkbookEvaluator:
         f_ws = self.wb_formulas[sheet_name]
         v_ws = self.wb_values[sheet_name] if self.wb_values is not None and sheet_name in self.wb_values.sheetnames else None
 
-        f_cell = f_ws.cell(row=row, column=col)
+        f_cell = f_ws._cells.get((row, col))
+        if f_cell is None:
+            return None
         raw_formula = f_cell.value
         data_type = getattr(f_cell, "data_type", None)
 
@@ -645,18 +670,20 @@ class WorkbookEvaluator:
             tokens = _tokenize(formula_text)
             ast = _Parser(tokens).parse()
             result = self._eval_node(ast, sheet_name, depth + 1)
+            # 直接引用空单元格、IF 省略返回值时，公式单元格的结果为数字 0。
+            if result is None:
+                result = 0
             self.cache[key] = result
             return result
         finally:
             self.visiting.discard(key)
 
     def _expand_range(self, rng: RangeRef, current_sheet: str, depth: int) -> Tuple[int, int, List[List[Any]]]:
-        target_sheet = rng.sheet or current_sheet
-        if target_sheet not in self.wb_formulas.sheetnames:
+        target_sheet = self.sheet_names.get((rng.sheet or current_sheet).lower())
+        if target_sheet is None:
             raise _CellErrorSignal(ExcelErrorValue("#REF!"))
-        ws = self.wb_formulas[target_sheet]
-        max_r = min(rng.max_row, max(1, ws.max_row or 1))
-        max_c = min(rng.max_col, max(1, ws.max_column or 1))
+        # 显式引用的空白行列也参与 COUNTBLANK、INDEX 和条件区域对齐。
+        max_r, max_c = rng.max_row, rng.max_col
         if (max_r - rng.min_row + 1) * (max_c - rng.min_col + 1) > 20000:
             raise FormulaEvalError("公式引用区域过大，超过本地求值限制")
         grid: List[List[Any]] = []
@@ -757,6 +784,8 @@ class WorkbookEvaluator:
         name = raw_name.upper()
         if name.startswith("_XLFN."):
             name = name[6:]
+        if name in ("TRUE", "FALSE") and not args:
+            return name == "TRUE"
 
         # 惰性/条件类函数优先处理
         if name == "IF":
@@ -790,10 +819,8 @@ class WorkbookEvaluator:
         if name == "IFERROR":
             if len(args) != 2:
                 raise FormulaEvalError("IFERROR 需要 2 个参数")
-            try:
-                val = self._eval_node(args[0], current_sheet, depth)
-            except FormulaEvalError:
-                return self._eval_node(args[1], current_sheet, depth)
+            # IFERROR 只能处理 Excel 错误值，不能掩盖循环引用或求值器能力限制。
+            val = self._eval_node(args[0], current_sheet, depth)
             if _is_err(val):
                 return self._eval_node(args[1], current_sheet, depth)
             return val
@@ -832,12 +859,12 @@ class WorkbookEvaluator:
 # --------------------------------------------------------------------------
 # 函数表实现
 # --------------------------------------------------------------------------
-def _collect_numbers(ev: WorkbookEvaluator, args, sheet: str, depth: int) -> List[float]:
+def _collect_numbers(ev: WorkbookEvaluator, args, sheet: str, depth: int, *, counting=False) -> List[float]:
     nums: List[float] = []
     for arg in args:
-        if isinstance(arg, _RefNode) and isinstance(arg.ref, RangeRef):
+        if isinstance(arg, _RefNode):
             for v in ev._iter_arg_values(arg, sheet, depth):
-                if _is_err(v):
+                if _is_err(v) and not counting:
                     raise _CellErrorSignal(v)
                 if isinstance(v, (int, float)) and not isinstance(v, bool):
                     nums.append(float(v))
@@ -845,6 +872,8 @@ def _collect_numbers(ev: WorkbookEvaluator, args, sheet: str, depth: int) -> Lis
                     nums.append(_to_number(v))
         else:
             v = ev._eval_node(arg, sheet, depth)
+            if counting and _is_err(v):
+                continue
             if _is_err(v):
                 raise _CellErrorSignal(v)
             if v is None or v == "":
@@ -852,7 +881,8 @@ def _collect_numbers(ev: WorkbookEvaluator, args, sheet: str, depth: int) -> Lis
             try:
                 nums.append(_to_number(v))
             except ValueError:
-                raise _CellErrorSignal(ExcelErrorValue("#VALUE!"))
+                if not counting:
+                    raise _CellErrorSignal(ExcelErrorValue("#VALUE!"))
     return nums
 
 
@@ -888,14 +918,14 @@ def _fn_product(ev: WorkbookEvaluator, args, sheet: str, depth: int):
 
 
 def _fn_count(ev: WorkbookEvaluator, args, sheet: str, depth: int):
-    return len(_collect_numbers(ev, args, sheet, depth))
+    return len(_collect_numbers(ev, args, sheet, depth, counting=True))
 
 
 def _fn_counta(ev: WorkbookEvaluator, args, sheet: str, depth: int):
     total = 0
     for arg in args:
         for v in ev._iter_arg_values(arg, sheet, depth):
-            if v is not None and v != "":
+            if v is not None:
                 total += 1
     return total
 
@@ -917,26 +947,44 @@ def _fn_countif(ev: WorkbookEvaluator, args, sheet: str, depth: int):
     return sum(1 for v in vals if _matches_criteria(v, crit))
 
 
-def _fn_sumif(ev: WorkbookEvaluator, args, sheet: str, depth: int):
+def _reference_range(node):
+    if not isinstance(node, _RefNode):
+        raise FormulaEvalError("条件统计需要单元格或区域引用")
+    ref = node.ref
+    if isinstance(ref, CellRef):
+        return RangeRef(ref.sheet, ref.row, ref.row, ref.col, ref.col)
+    return ref
+
+
+def _conditional_numbers(ev, args, sheet, depth):
     if len(args) not in (2, 3):
-        raise FormulaEvalError("SUMIF 参数个数错误")
+        raise FormulaEvalError("条件统计参数个数错误")
+    area = _reference_range(args[0])
     crit_vals = ev._iter_arg_values(args[0], sheet, depth)
-    crit = ev._eval_node(args[1], sheet, depth)
-    sum_vals = ev._iter_arg_values(args[2], sheet, depth) if len(args) == 3 else crit_vals
-    total = 0.0
-    for cv, sv in zip(crit_vals, sum_vals):
-        if _matches_criteria(cv, crit) and isinstance(sv, (int, float)) and not isinstance(sv, bool):
-            total += float(sv)
-    return _clean_number(total)
+    crit = _eval_scalar(ev, args[1], sheet, depth)
+    values = crit_vals
+    if len(args) == 3:
+        # SUMIF/AVERAGEIF 从第三个参数的左上角按条件区域的形状取数。
+        start = _reference_range(args[2])
+        aligned = RangeRef(start.sheet, start.min_row, start.min_row + area.max_row - area.min_row,
+                           start.min_col, start.min_col + area.max_col - area.min_col)
+        if aligned.max_row > 1048576 or aligned.max_col > 16384:
+            raise _CellErrorSignal(ExcelErrorValue("#REF!"))
+        values = ev._iter_arg_values(_RefNode(aligned), sheet, depth)
+    for cv, value in zip(crit_vals, values, strict=True):
+        if _matches_criteria(cv, crit):
+            if _is_err(value):
+                raise _CellErrorSignal(value)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                yield float(value)
+
+
+def _fn_sumif(ev: WorkbookEvaluator, args, sheet: str, depth: int):
+    return _clean_number(sum(_conditional_numbers(ev, args, sheet, depth)))
 
 
 def _fn_averageif(ev: WorkbookEvaluator, args, sheet: str, depth: int):
-    if len(args) not in (2, 3):
-        raise FormulaEvalError("AVERAGEIF 参数个数错误")
-    crit_vals = ev._iter_arg_values(args[0], sheet, depth)
-    crit = ev._eval_node(args[1], sheet, depth)
-    avg_vals = ev._iter_arg_values(args[2], sheet, depth) if len(args) == 3 else crit_vals
-    picked = [float(sv) for cv, sv in zip(crit_vals, avg_vals) if _matches_criteria(cv, crit) and isinstance(sv, (int, float)) and not isinstance(sv, bool)]
+    picked = list(_conditional_numbers(ev, args, sheet, depth))
     if not picked:
         return ExcelErrorValue("#DIV/0!")
     return _clean_number(sum(picked) / len(picked))
@@ -945,16 +993,23 @@ def _fn_averageif(ev: WorkbookEvaluator, args, sheet: str, depth: int):
 def _fn_sumifs(ev: WorkbookEvaluator, args, sheet: str, depth: int):
     if len(args) < 3 or len(args) % 2 == 0:
         raise FormulaEvalError("SUMIFS 参数个数错误")
+    area = _reference_range(args[0])
     sum_vals = ev._iter_arg_values(args[0], sheet, depth)
     pairs = []
     for idx in range(1, len(args), 2):
-        pairs.append((ev._iter_arg_values(args[idx], sheet, depth), ev._eval_node(args[idx + 1], sheet, depth)))
+        ref = _reference_range(args[idx])
+        if (area.max_row - area.min_row != ref.max_row - ref.min_row or
+                area.max_col - area.min_col != ref.max_col - ref.min_col):
+            return ExcelErrorValue("#VALUE!")
+        pairs.append((ev._iter_arg_values(args[idx], sheet, depth),
+                      _eval_scalar(ev, args[idx + 1], sheet, depth)))
     total = 0.0
     for row_idx, sv in enumerate(sum_vals):
-        if not (isinstance(sv, (int, float)) and not isinstance(sv, bool)):
-            continue
-        if all(row_idx < len(cvals) and _matches_criteria(cvals[row_idx], crit) for cvals, crit in pairs):
-            total += float(sv)
+        if all(_matches_criteria(cvals[row_idx], crit) for cvals, crit in pairs):
+            if _is_err(sv):
+                return sv
+            if isinstance(sv, (int, float)) and not isinstance(sv, bool):
+                total += float(sv)
     return _clean_number(total)
 
 
@@ -965,7 +1020,7 @@ def _eval_scalar(ev: WorkbookEvaluator, node, sheet: str, depth: int) -> Any:
     return val
 
 
-def _fn_round(ev, args, sheet, depth):
+def _round_decimal(ev, args, sheet, depth, mode):
     if len(args) != 2:
         raise FormulaEvalError("ROUND 需要 2 个参数")
     num = _to_number(_eval_scalar(ev, args[0], sheet, depth))
@@ -974,32 +1029,26 @@ def _fn_round(ev, args, sheet, depth):
     value = Decimal(str(num))
     if digits >= -value.as_tuple().exponent:
         return _clean_number(num)
-    if -digits > value.adjusted() + 1:
+    if not value or (-digits > value.adjusted() + 1 and mode != ROUND_UP):
         return 0
+    if -digits > 308:
+        return ExcelErrorValue("#NUM!")
     with localcontext() as ctx:
         ctx.prec = max(28, len(value.as_tuple().digits) + 1)
-        val = float(value.quantize(Decimal(1).scaleb(-digits), rounding=ROUND_HALF_UP))
+        val = float(value.quantize(Decimal(1).scaleb(-digits), rounding=mode))
     return _clean_number(val)
 
 
+def _fn_round(ev, args, sheet, depth):
+    return _round_decimal(ev, args, sheet, depth, ROUND_HALF_UP)
+
+
 def _fn_roundup(ev, args, sheet, depth):
-    if len(args) != 2:
-        raise FormulaEvalError("ROUNDUP 需要 2 个参数")
-    num = _to_number(_eval_scalar(ev, args[0], sheet, depth))
-    digits = int(_to_number(_eval_scalar(ev, args[1], sheet, depth)))
-    factor = 10 ** digits
-    val = math.ceil(abs(num) * factor) / factor
-    return _clean_number(val if num >= 0 else -val)
+    return _round_decimal(ev, args, sheet, depth, ROUND_UP)
 
 
 def _fn_rounddown(ev, args, sheet, depth):
-    if len(args) != 2:
-        raise FormulaEvalError("ROUNDDOWN 需要 2 个参数")
-    num = _to_number(_eval_scalar(ev, args[0], sheet, depth))
-    digits = int(_to_number(_eval_scalar(ev, args[1], sheet, depth)))
-    factor = 10 ** digits
-    val = math.floor(abs(num) * factor) / factor
-    return _clean_number(val if num >= 0 else -val)
+    return _round_decimal(ev, args, sheet, depth, ROUND_DOWN)
 
 
 def _fn_int(ev, args, sheet, depth):
@@ -1124,13 +1173,15 @@ def _fn_textjoin(ev, args, sheet, depth):
 def _fn_left(ev, args, sheet, depth):
     text = _to_text(_eval_scalar(ev, args[0], sheet, depth))
     count = int(_to_number(_eval_scalar(ev, args[1], sheet, depth))) if len(args) > 1 else 1
-    return "" if count <= 0 else text[:count]
+    return ExcelErrorValue("#VALUE!") if count < 0 else text[:count]
 
 
 def _fn_right(ev, args, sheet, depth):
     text = _to_text(_eval_scalar(ev, args[0], sheet, depth))
     count = int(_to_number(_eval_scalar(ev, args[1], sheet, depth))) if len(args) > 1 else 1
-    return "" if count <= 0 else text[-count:]
+    if count < 0:
+        return ExcelErrorValue("#VALUE!")
+    return text[-count:] if count else ""
 
 
 def _fn_mid(ev, args, sheet, depth):
@@ -1231,15 +1282,19 @@ def _fn_text(ev, args, sheet, depth):
         num = _to_number(val)
     except ValueError:
         return _to_text(val)
-    if fmt.endswith("%"):
-        decimals = len(fmt[:-1].split(".")[1]) if "." in fmt else 0
-        return f"{num * 100:.{decimals}f}%"
-    if "." in fmt:
-        decimals = len(fmt.split(".")[1])
-        comma = "," if "," in fmt else ""
-        return f"{num:{comma}.{decimals}f}"
-    if fmt in ("0", "#,##0"):
-        return f"{int(round(num)):,}" if "," in fmt else str(int(round(num)))
+    match = re.fullmatch(r"(#,##)?(0+)(?:[.](0+))?(%?)", fmt)
+    if match:
+        grouping, zeros, frac, percent = match.groups()
+        places = len(frac or "")
+        value = Decimal(str(num)) * (100 if percent else 1)
+        with localcontext() as ctx:
+            ctx.prec = max(28, value.adjusted() + places + 2)
+            rounded = value.quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP)
+        whole, dot, fraction = format(abs(rounded), "f").partition(".")
+        whole = whole.zfill(len(zeros))
+        if grouping:
+            whole = f"{int(whole):,}"
+        return ("-" if rounded < 0 else "") + whole + dot + fraction + percent
     return _to_text(val)
 
 
@@ -1507,6 +1562,7 @@ def evaluate_workbook_formulas(
         raw = f_ws.cell(row=row, column=col).value
         formula_str = raw if isinstance(raw, str) else str(getattr(raw, "text", raw) or "")
         try:
+            evaluator.steps = 0  # 每条公式独立限额，互相引用时仍共用本次预算
             value = evaluator.evaluate_cell(sheet_name, row, col)
             resolved[(row, col)] = value
         except FormulaEvalError as exc:

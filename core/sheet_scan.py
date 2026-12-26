@@ -57,33 +57,24 @@ def _local(tag: str) -> str:
     return tag.rsplit("}", 1)[-1]
 
 
-def _sheet_part(zf: zipfile.ZipFile, sheet_name: Optional[str], sheet_index: int) -> str:
-    """在 ``xl/workbook.xml`` 及其 rels 中找到目标工作表对应的 XML 部件路径。"""
+def worksheet_parts(zf: zipfile.ZipFile) -> dict[str, str]:
+    """按工作簿顺序列出数据表对应的部件，忽略独立图表页。"""
     workbook = ET.fromstring(zf.read("xl/workbook.xml"))
-    sheets = [el for el in workbook.iter() if _local(el.tag) == "sheet"]
-
-    rid = None
-    for position, element in enumerate(sheets):
-        attrs = {_local(key): value for key, value in element.attrib.items()}
-        if sheet_name is not None and attrs.get("name") == sheet_name:
-            rid = attrs.get("id")
-            break
-        if sheet_name is None and position == sheet_index:
-            rid = attrs.get("id")
-            break
-    if rid is None and 0 <= sheet_index < len(sheets):
-        rid = {_local(k): v for k, v in sheets[sheet_index].attrib.items()}.get("id")
-    if rid is None:
-        raise ValueError("工作簿中找不到目标工作表")
-
     rels = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
-    for element in rels.iter():
-        if _local(element.tag) == "Relationship" and element.attrib.get("Id") == rid:
-            target = element.attrib.get("Target", "")
-            if target.startswith("/"):
-                return target.lstrip("/")
-            return posixpath.normpath(posixpath.join("xl", target))
-    raise ValueError("工作簿关系文件中找不到目标工作表")
+    targets = {
+        el.get("Id"): el.get("Target")
+        for el in rels
+        if el.get("Type", "").endswith("/worksheet")
+    }
+    parts = {}
+    for element in workbook.iter():
+        if _local(element.tag) != "sheet":
+            continue
+        attrs = {_local(k): v for k, v in element.attrib.items()}
+        target = targets.get(attrs.get("id"))
+        if target:
+            parts[attrs["name"]] = posixpath.normpath(posixpath.join("xl", target)).lstrip("/")
+    return parts
 
 
 def _row_has_value(row_element) -> bool:
@@ -148,12 +139,15 @@ def scan_sheet_structure(
 ) -> SheetStructure:
     """扫描 ``.xlsx/.xlsm`` 工作表结构（流式解析，不加载样式与共享字符串）。"""
     with zipfile.ZipFile(str(path)) as archive:
-        part = _sheet_part(archive, sheet_name, sheet_index)
+        from .common import _resolve_sheet
+
+        parts = worksheet_parts(archive)
+        part = parts[_resolve_sheet(list(parts), sheet_name or sheet_index)]
         with archive.open(part) as stream:
             return _parse_sheet_xml(stream)
 
 
-def scan_xls_structure(path, sheet_name: Optional[str] = None) -> SheetStructure:
+def scan_xls_structure(path, sheet_name: Optional[str] = None, sheet_index: int = 0) -> SheetStructure:
     """扫描旧版 ``.xls`` 工作表结构（基于 xlrd）。"""
     import xlrd
 
@@ -162,8 +156,9 @@ def scan_xls_structure(path, sheet_name: Optional[str] = None) -> SheetStructure
     book = xlrd.open_workbook(str(path), on_demand=True, formatting_info=True)
     try:
         names = book.sheet_names()
-        if sheet_name in (None, "") or sheet_name not in names:
-            sheet_name = names[0]
+        from .common import _resolve_sheet
+
+        sheet_name = _resolve_sheet(names, sheet_name or sheet_index)
         sheet = book.sheet_by_name(sheet_name)
         merged = [
             (row_lo + 1, row_hi, col_lo + 1, col_hi)
@@ -185,5 +180,5 @@ def scan_structure(path, sheet_name: Optional[str] = None, sheet_index: int = 0)
     from .common import is_xls_file
 
     if is_xls_file(path):
-        return scan_xls_structure(path, sheet_name)
+        return scan_xls_structure(path, sheet_name, sheet_index)
     return scan_sheet_structure(path, sheet_name, sheet_index)

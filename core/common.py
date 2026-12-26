@@ -49,6 +49,8 @@ _WINDOWS_RESERVED_NAMES = {
     "PRN",
     "AUX",
     "NUL",
+    "CONIN$", "CONOUT$",
+    "COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³",
     "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
     "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 }
@@ -124,9 +126,23 @@ def io_guard(path: Optional[str] = None):
         raise PrismSheetError(detail) from exc
 
 
+def publish_output(tmp, target, allow_overwrite: bool) -> None:
+    """提交时仍检查重名，避免检查路径至保存期间新建的文件被覆盖。"""
+    try:
+        if allow_overwrite:
+            os.replace(tmp, target)
+        elif os.name == "nt":
+            os.rename(tmp, target)  # Windows 目标已存在时原子失败
+        else:
+            os.link(tmp, target)
+            os.unlink(tmp)
+    except FileExistsError as exc:
+        raise PrismSheetError(f"写入期间目标文件已存在，已停止以免覆盖：{target}") from exc
+
+
 @contextlib.contextmanager
-def atomic_output(target):
-    """原子写出：先写同目录临时文件，成功后再 ``os.replace`` 成目标文件。
+def atomic_output(target, *, allow_overwrite=True):
+    """原子写出：先写同目录临时文件，成功后再按覆盖策略提交。
 
     * 任务失败 / 被取消 / 磁盘写满时，目标位置**不会留下半截文件**；
     * 目标被占用导致替换失败时，翻译为 :class:`FileLockedError`。
@@ -137,7 +153,7 @@ def atomic_output(target):
     try:
         yield tmp
         with io_guard(target):
-            os.replace(tmp, target)
+            publish_output(tmp, target, allow_overwrite)
     except BaseException:
         with contextlib.suppress(OSError):
             os.remove(tmp)
@@ -331,6 +347,15 @@ def collect_files(
     return result
 
 
+def utf16_length(text: str) -> int:
+    """Windows 路径长度按 UTF-16 代码单元计算，部分字符占两个位置。"""
+    return len(text.encode("utf-16-le", errors="surrogatepass")) // 2
+
+
+def _truncate_utf16(text: str, limit: int) -> str:
+    return text.encode("utf-16-le")[:2 * limit].decode("utf-16-le", errors="ignore")
+
+
 def sanitize_filename(
     name: str,
     replacement: str = "_",
@@ -352,23 +377,16 @@ def sanitize_filename(
     cleaned = _CONTROL_CHARS_RE.sub(replacement, cleaned)
     cleaned = cleaned.strip().rstrip(". ")
 
-    if not cleaned:
-        return fallback[:limit]
-
+    cleaned = cleaned or fallback
     stem, ext = os.path.splitext(cleaned)
-    if stem.upper() in _WINDOWS_RESERVED_NAMES:
-        stem = f"_{stem}"
-        cleaned = stem + ext
-
-    if len(cleaned) > limit:
-        keep = limit - len(ext)
-        if keep > 0:
-            cleaned = stem[:keep] + ext
-        else:
-            # 拆分依据值里的点不一定是真正的扩展名。若“扩展名”本身已经超过
-            # 限制，不能再用负切片清空主干，必须直接截断以保证长度上限。
-            cleaned = cleaned[:limit]
-
+    if utf16_length(cleaned) > limit:
+        keep = limit - utf16_length(ext)
+        short = _truncate_utf16(stem, keep) if keep > 0 else ""
+        cleaned = short + ext if short else _truncate_utf16(cleaned, limit)
+    cleaned = cleaned.rstrip(". ") or "_"
+    # 截断也可能产生保留名。设备名的判定只取第一个点之前的部分。
+    if is_reserved_filename(cleaned):
+        cleaned = _truncate_utf16("_" + cleaned, limit).rstrip(". ")
     return cleaned
 
 
@@ -386,14 +404,14 @@ def format_sheet_name(name: str, used: Optional[Iterable[str]] = None, fallback:
     if not cleaned:
         cleaned = fallback
 
-    base = cleaned[:SHEET_NAME_MAX]
+    base = _truncate_utf16(cleaned, SHEET_NAME_MAX).rstrip("' ") or "Sheet"
     if base.lower() not in used_lower:
         return base
 
     index = 2
     while True:
         suffix = f"_{index}"
-        candidate = base[: SHEET_NAME_MAX - len(suffix)] + suffix
+        candidate = _truncate_utf16(base, SHEET_NAME_MAX - len(suffix)) + suffix
         if candidate.lower() not in used_lower:
             return candidate
         index += 1
@@ -401,7 +419,7 @@ def format_sheet_name(name: str, used: Optional[Iterable[str]] = None, fallback:
 
 def is_reserved_filename(stem: str) -> bool:
     """判断主干名是否命中 Windows 保留设备名（CON/PRN/AUX/NUL/COM1-9/LPT1-9）。"""
-    return str(stem).upper() in _WINDOWS_RESERVED_NAMES
+    return str(stem).partition(".")[0].rstrip(" ").upper() in _WINDOWS_RESERVED_NAMES
 
 
 def has_illegal_filename_chars(name: str) -> bool:
@@ -601,44 +619,77 @@ def xlsx_input(path):
         yield str(path)
 
 
-def _open_readonly_xlsx(source):
-    return openpyxl.load_workbook(source, read_only=True, data_only=True)
-
-
-def _read_xlsx_sheet_names_and_header(
-    path, sheet_name, header_row: int
-) -> Tuple[List[str], str, List]:
-    """一次只读加载同时取出 Sheet 名列表、目标 Sheet 名与表头行原始值。
-
-    只读模式下 ``max_row`` 来自 ``<dimension>`` 声明，部分生成器写得不准，
-    这里先 ``reset_dimensions()`` 再按实际行迭代，避免"表头行为空"的误判。
-    """
-    with xlsx_input(path) as source, closing(_open_readonly_xlsx(source)) as wb:
-        names = list(wb.sheetnames)
-        actual = _resolve_sheet(names, sheet_name)
-        ws = wb[actual]
-        reset = getattr(ws, "reset_dimensions", None)
-        if callable(reset):
-            reset()
-        row = next(
-            ws.iter_rows(min_row=header_row, max_row=header_row, values_only=True),
-            None,
-        )
-        return names, actual, (list(row) if row else [])
-
-
 def read_sheet_names(path) -> List[str]:
-    """读取工作簿中所有 Sheet 名（只读元数据，速度快）。"""
+    """只列出带单元格的工作表，图表页不能作为数据表。"""
     with io_guard(path):
         _check_not_encrypted(path)
         if is_xls_file(path):
-            book = _open_xls(path)
-            try:
+            with _open_xls(path) as book:
                 return list(book.sheet_names())
-            finally:
-                book.release_resources()
-        with xlsx_input(path) as source, closing(_open_readonly_xlsx(source)) as wb:
-            return list(wb.sheetnames)
+        with xlsx_input(path) as source, closing(openpyxl.load_workbook(
+            source, read_only=True, data_only=True, keep_links=False
+        )) as wb:
+            return [ws.title for ws in wb.worksheets]
+
+
+def xls_cell_value(cell, datemode):
+    import xlrd
+
+    if cell.ctype in (xlrd.XL_CELL_BLANK, xlrd.XL_CELL_EMPTY):
+        return None
+    if cell.ctype == xlrd.XL_CELL_DATE:
+        date = xlrd.xldate_as_datetime(cell.value, datemode)
+        return date.time() if 0 <= cell.value < 1 else date
+    if cell.ctype == xlrd.XL_CELL_BOOLEAN:
+        return bool(cell.value)
+    if cell.ctype == xlrd.XL_CELL_ERROR:
+        return xlrd.error_text_from_code.get(cell.value, "#VALUE!")
+    if cell.ctype == xlrd.XL_CELL_NUMBER and cell.value.is_integer():
+        return int(cell.value)
+    return cell.value
+
+
+def iter_table_rows(path, sheet_name, first, last=None, *, formulas=False):
+    """按实际行号逐行读取，保留中间空行、布尔、数字、日期和文本的类型。"""
+    with io_guard(path):
+        if is_xls_file(path):
+            with _open_xls(path) as book:
+                sheet = book.sheet_by_name(_resolve_sheet(book.sheet_names(), sheet_name))
+                for r in range(first - 1, min(last or sheet.nrows, sheet.nrows)):
+                    yield tuple(xls_cell_value(c, book.datemode) for c in sheet.row(r))
+        else:
+            with xlsx_input(path) as source, closing(openpyxl.load_workbook(
+                source, read_only=True, data_only=not formulas, keep_links=False
+            )) as wb:
+                actual = _resolve_sheet([ws.title for ws in wb.worksheets], sheet_name)
+                ws = wb[actual]
+                ws.reset_dimensions()
+                yield from ws.iter_rows(min_row=first, max_row=last, values_only=not formulas)
+
+
+def read_preview_rows(path, sheet_name, first, last, overrides=None):
+    """表头扫描遇到公式时采用缓存或本地结果，与正式执行的列名一致。"""
+    if first < 1:
+        raise PrismSheetError("表头行号必须大于等于 1")
+    _check_not_encrypted(path)
+    if overrides is None and not is_xls_file(path):
+        cells = list(iter_table_rows(path, sheet_name, first, last, formulas=True))
+        if not any(c.data_type == "f" for row in cells for c in row):
+            return [[c.value for c in row] for row in cells]
+        from .excel_guard import FORMULA_EVALUATE_OR_WARN, inspect_and_resolve_sheet
+
+        overrides = inspect_and_resolve_sheet(
+            path, sheet_name, policy=FORMULA_EVALUATE_OR_WARN
+        ).overrides
+    rows = [list(row) for row in iter_table_rows(path, sheet_name, first, last)]
+    for (r, c), value in (overrides or {}).items():
+        if first <= r <= last and c >= 1:
+            while len(rows) <= r - first:
+                rows.append([])
+            row = rows[r - first]
+            row.extend([None] * (c - len(row)))
+            row[c - 1] = value
+    return rows
 
 
 def read_header_row(
@@ -647,33 +698,8 @@ def read_header_row(
     header_row: int = 1,
     overrides: Optional[Dict[Tuple[int, int], Any]] = None,
 ) -> List:
-    """只读取指定 Sheet 的表头行原始值（openpyxl 只读模式 + values_only）。"""
-    if header_row < 1:
-        raise PrismSheetError("表头行号必须大于等于 1")
-
-    with io_guard(path):
-        _check_not_encrypted(path)
-        if is_xls_file(path):
-            book = _open_xls(path)
-            try:
-                name = _resolve_sheet(book.sheet_names(), sheet_name)
-                sheet = book.sheet_by_name(name)
-                if header_row - 1 >= sheet.nrows:
-                    header = []
-                else:
-                    header = list(sheet.row_values(header_row - 1))
-            finally:
-                book.release_resources()
-        else:
-            _, _, header = _read_xlsx_sheet_names_and_header(path, sheet_name, header_row)
-
-        if overrides:
-            for (r, c), val in overrides.items():
-                if r == header_row and c >= 1:
-                    while len(header) < c:
-                        header.append(None)
-                    header[c - 1] = val
-        return header
+    rows = read_preview_rows(path, sheet_name, header_row, header_row, overrides)
+    return rows[0] if rows else []
 
 
 def read_dataframe(
@@ -683,96 +709,39 @@ def read_dataframe(
     nrows: Optional[int] = None,
     overrides: Optional[Dict[Tuple[int, int], Any]] = None,
 ) -> pd.DataFrame:
-    """极速引擎读取：pandas + 规范化列名 + 整数列降级。
-
-    * 按文件真实格式自动选择 ``xlrd`` 或 ``openpyxl`` 引擎；
-    * ``dtype=object`` + ``keep_default_na=False`` 保留文本编号与 ``"NA"``/``"NULL"`` 等合法字符；
-    * 列名统一走 :func:`normalize_header`，与保真引擎口径一致；
-    * ``header_row`` 之前的行（大标题、说明行）被丢弃；
-    * 可选 ``overrides`` 回填本地公式求值结果。
-    """
+    """从原始单元格构造 DataFrame，避免解析器将 True/1、False/0 合并。"""
     if header_row < 1:
         raise PrismSheetError("表头行号必须大于等于 1")
-
+    if nrows is not None and nrows < 0:
+        raise PrismSheetError("读取行数不能为负数")
     with io_guard(path):
         _check_not_encrypted(path)
-        if is_xls_file(path):
-            book = _open_xls(path)
-            try:
-                actual_name = _resolve_sheet(book.sheet_names(), sheet_name)
-                sheet = book.sheet_by_name(actual_name)
-                raw_header = (
-                    list(sheet.row_values(header_row - 1)) if header_row - 1 < sheet.nrows else []
-                )
-            finally:
-                book.release_resources()
-            engine = "xlrd"
-        else:
-            _, actual_name, raw_header = _read_xlsx_sheet_names_and_header(
-                path, sheet_name, header_row
-            )
-            engine = "openpyxl"
+        last = header_row + nrows if nrows is not None else None
+        fixes = {}
+        for (r, c), value in (overrides or {}).items():
+            if r >= header_row and c >= 1 and (last is None or r <= last):
+                fixes.setdefault(r, {})[c - 1] = value
 
-        if overrides:
-            for (r, c), val in overrides.items():
-                if r == header_row and c >= 1:
-                    while len(raw_header) < c:
-                        raw_header.append(None)
-                    raw_header[c - 1] = val
-
-        # object 禁用 pandas 的自动数值推断，keep_default_na=False 避免 "NA"/"NULL" 被误当空值；
-        # 真正空白单元格仍为 NaN，整数列由 downcast_integral_floats() 统一处理。
-        kwargs = {
-            "sheet_name": actual_name,
-            "header": header_row - 1,
-            "engine": engine,
-            "dtype": object,
-            "keep_default_na": False,
-            "na_values": [""],
-        }
-        if nrows is not None:
-            kwargs["nrows"] = nrows
-
-        with xlsx_input(path) as source:
-            try:
-                df = pd.read_excel(source, **kwargs)
-            except ValueError as exc:
-                if "Passed header" in str(exc):
-                    raise ExcelFileError(
-                        f"{os.path.basename(str(path))}：表头行号 {header_row} 超出了"
-                        f"工作表「{actual_name}」的数据范围，请调小「表头所在行号」"
-                    ) from exc
-                raise
-
-        if overrides:
-            data_overrides = {
-                (r - header_row - 1, c - 1): val
-                for (r, c), val in overrides.items()
-                if r > header_row and c >= 1 and (nrows is None or (r - header_row - 1) < nrows)
-            }
-            if data_overrides:
-                need_rows = max(r for r, _c in data_overrides) + 1
-                need_cols = max(c for _r, c in data_overrides) + 1
-                if need_cols > len(df.columns):
-                    for col_idx in range(len(df.columns), need_cols):
-                        while len(raw_header) <= col_idx:
-                            raw_header.append(None)
-                        df[f"Unnamed: {col_idx}"] = None
-                if need_rows > len(df):
-                    missing = need_rows - len(df)
-                    pad = pd.DataFrame(
-                        [[None] * len(df.columns)] * missing,
-                        columns=df.columns,
-                    )
-                    df = pd.concat([df, pad], ignore_index=True)
-                for (r_idx, c_idx), val in data_overrides.items():
-                    df.iat[r_idx, c_idx] = val
-
-        normalized = normalize_header(raw_header)
-        df.columns = [
-            normalized[i] if i < len(normalized) else str(col)
-            for i, col in enumerate(df.columns)
-        ]
+        rows = []
+        width = 0
+        for r, values in enumerate(iter_table_rows(path, sheet_name, header_row, last), header_row):
+            row = list(values)
+            for col, value in fixes.get(r, {}).items():
+                row.extend([None] * (col + 1 - len(row)))
+                row[col] = value
+            while row and row[-1] in (None, ""):
+                row.pop()
+            width = max(width, len(row))
+            if row or r == header_row:
+                # 跳过末尾大段仅有格式的空行，遇到实际值时再补齐内部空行。
+                rows.extend([()] * (r - header_row - len(rows)))
+                rows.append(row)
+        if not rows and header_row > 1:
+            raise ExcelFileError(f"表头行号 {header_row} 超出了工作表的数据范围，请调小表头行号")
+        header = rows.pop(0) if rows else []
+        header.extend([None] * (width - len(header)))
+        df = pd.DataFrame(rows, dtype=object).reindex(columns=range(width))
+        df.columns = normalize_header(header)
         return downcast_integral_floats(df)
 
 
@@ -848,12 +817,12 @@ def _protect_formula_like_strings(ws) -> None:
     cells = getattr(ws, "_cells", None)
     if isinstance(cells, dict):
         for cell in cells.values():
-            if isinstance(cell.value, str) and cell.value.startswith("="):
+            if isinstance(cell.value, str) and cell.value.startswith(("=", "#")):
                 cell.data_type = "s"
         return
     for row in ws.iter_rows():
         for cell in row:
-            if isinstance(cell.value, str) and cell.value.startswith("="):
+            if isinstance(cell.value, str) and cell.value.startswith(("=", "#")):
                 cell.data_type = "s"
 
 
@@ -919,10 +888,14 @@ def load_workbook(path, data_only: bool = True):
             raise ExcelFileError(f"{os.path.basename(str(path))} 无法打开：{exc}") from exc
 
 
-def save_workbook(wb, path) -> str:
+def save_workbook(wb, path, *, reporter=None, allow_overwrite=True) -> str:
     """保存 openpyxl 工作簿（原子写出），``PermissionError`` 翻译为占用提示。"""
     target = str(path)
-    with atomic_output(target) as tmp:
+    with atomic_output(target, allow_overwrite=allow_overwrite) as tmp:
         with io_guard(target):
+            if reporter:
+                reporter.check_cancel()
             wb.save(tmp)
+            if reporter:
+                reporter.check_cancel()
     return target
