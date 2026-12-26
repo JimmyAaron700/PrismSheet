@@ -178,6 +178,7 @@ def test_window_and_theme(app, window) -> None:
     check("QCheckBox::indicator" in qss and "QRadioButton::indicator" in qss,
           "复选框与单选框使用统一的 Material 指示器尺寸")
     # 回归保护：用 QSS 样式化这两个子控件会让 Fusion 停止绘制箭头（实测箭头消失）
+    window.split_tab.basis.setCurrentIndex(0)
     check("QSpinBox::up-button" not in qss and "QComboBox::drop-down" not in qss,
           "浅色主题不样式化微调框/下拉框子控件（保证箭头可见）")
     check(window.banner.objectName() == "Banner", "顶部说明条由主题统一着色（无内联样式）")
@@ -269,7 +270,8 @@ def test_theme_toggle_and_narrow_log_controls(app, window) -> None:
 
 def test_responsive_layout_and_theme_interactions(app, window) -> None:
     print("\n=== Bento 响应式布局 · 双主题 · 遮挡检查 ===")
-    tabs = (("合并", window.merge_tab), ("拆分", window.split_tab), ("重命名", window.rename_tab))
+    tabs = (("合并", window.merge_tab), ("拆分", window.split_tab),
+            ("整表拆分", window.split_tab), ("重命名", window.rename_tab))
     for name, tab in tabs:
         check(tab.findChild(QScrollArea) is not None and hasattr(tab, "bento_grid"),
               f"{name}页使用复用 BentoGrid 与纵向滚动容器")
@@ -311,6 +313,8 @@ def test_responsive_layout_and_theme_interactions(app, window) -> None:
         apply_theme(app, theme)
         window.resize(1240, 860)
         for name, tab in tabs:
+            if tab is window.split_tab:
+                tab.basis.setCurrentIndex(int(name == "整表拆分"))
             window.tabs.setCurrentWidget(tab)
             app.processEvents()
             scroll = tab.findChild(QScrollArea)
@@ -324,6 +328,8 @@ def test_responsive_layout_and_theme_interactions(app, window) -> None:
 
         window.resize(980, 680)
         for name, tab in tabs:
+            if tab is window.split_tab:
+                tab.basis.setCurrentIndex(int(name == "整表拆分"))
             window.tabs.setCurrentWidget(tab)
             app.processEvents()
             check(tab.bento_grid.compact, f"{theme} 最小尺寸：{name}页自动重排为单列")
@@ -334,6 +340,7 @@ def test_responsive_layout_and_theme_interactions(app, window) -> None:
                   f"{theme} 最小尺寸：{name}页可通过纵向滚动访问完整内容")
             verify_cards(theme, "最小尺寸", name, tab)
 
+    window.split_tab.basis.setCurrentIndex(0)
     check("QSpinBox::up-button" not in app.styleSheet() and "QComboBox::drop-down" not in app.styleSheet(),
           "两套主题保留原生按钮命中区，由 MaterialStyle 绘制箭头")
     apply_theme(app, "light")
@@ -522,6 +529,27 @@ def test_split_linkage(app, window, root) -> None:
         split_tab.btn_open_result.click()
         check(open_location.call_count == 1 and open_location.call_args.args[0] == split_tab._last_output,
               "拆分页打开目录按钮的信号槽参数正确")
+
+
+    split_tab.radio_sheets.setChecked(True)
+    split_tab.basis.setCurrentIndex(1)
+    check(pump(app, lambda: split_tab.sheet_list.count() > 0), "整表模式加载勾选列表")
+    check(split_tab.column_combo.isHidden() and split_tab.dir_edit.isEnabled()
+          and split_tab.file_edit.isHidden(), "整表模式隐藏按列参数及工作簿输出")
+    split_tab._select_sheets(False)
+    check(not split_tab.btn_run.isEnabled(), "没有勾选工作表时禁止执行")
+    split_tab.sheet_list.item(0).setCheckState(Qt.Checked)
+    check(split_tab._collect_options().selected_sheets == ["销售明细"], "收集用户实际勾选的表名")
+    split_tab.dir_edit.setText(os.path.join(root, "整表导出"))
+    split_tab.btn_run.click()
+    check(wait_idle(app, window) and not DIALOGS["critical"], "整表拆分后台执行成功")
+    check(os.path.isfile(os.path.join(root, "整表导出", "销售明细.xlsx")), "工作表名用于独立文件命名")
+    split_tab.dir_edit.setText(out_dir)
+    split_tab.basis.setCurrentIndex(0)
+    check(pump(app, lambda: "区域" in _combo_items(split_tab.column_combo))
+          and split_tab.file_edit.isEnabled(), "切回按列模式恢复列扫描与原输出方式")
+    split_tab.radio_files.setChecked(True)
+    split_tab.save_settings()
 
 
 def test_stale_scan_failure_is_ignored(app, window, root) -> None:
