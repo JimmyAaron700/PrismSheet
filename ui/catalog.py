@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 
+from .compare_tab import CompareTab
 from .merge_tab import MergeTab
 from .page import WorkspacePage
 from .rename_tab import RenameTab
@@ -21,6 +22,7 @@ PAGES = (
     PageSpec("merge", "多表合并", MergeTab, "单 Sheet 纵向合并 / 多 Sheet 工作簿 / 合并全部工作表", 1),
     PageSpec("split", "表格拆分", SplitTab, "按列值分组 / 按工作表拆成独立文件", 2),
     PageSpec("rename", "批量重命名", RenameTab, "前缀/后缀/替换/大小写/序号/实时预览/安全撤销", 3),
+    PageSpec("compare", "两表比对", CompareTab, "单列或组合键匹配 / 增删变更明细 / 重复键与空键排查", 4),
 )
 
 
