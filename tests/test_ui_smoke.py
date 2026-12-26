@@ -436,7 +436,7 @@ def test_merge_failure_restores_ui(app, window, root) -> None:
     # 写出阶段遇到 PermissionError（目录无写入权限 / 文件被占用）
     # 注意：界面默认不覆盖已有文件，目标会被自动改名，所以这里模拟的是"替换到目标位置失败"
     DIALOGS["critical"].clear()
-    with mock.patch("os.replace", side_effect=PermissionError(13, "denied", target)):
+    with mock.patch("core.common.publish_output", side_effect=PermissionError(13, "denied", target)):
         merge._on_run()
         check(wait_idle(app, window), "写出失败的任务会结束")
     message = DIALOGS["critical"][-1] if DIALOGS["critical"] else ""
@@ -502,6 +502,12 @@ def test_split_linkage(app, window, root) -> None:
     check(pump(app, lambda: "区域" in _combo_items(split_tab.column_combo)), "拆分依据列下拉框自动填充")
     columns = _combo_items(split_tab.column_combo)
     check("区域" in columns, f"列名正确：{columns}")
+    split_tab.header_spin.setValue(999)
+    check(not split_tab.btn_run.isEnabled(), "表头重新扫描时禁止复用旧列名执行")
+    check(pump(app, lambda: not split_tab.scan_runner.busy), "空表头扫描结束")
+    check(not split_tab.btn_run.isEnabled() and not split_tab.column_combo.count(), "空表头清空旧列")
+    split_tab.header_spin.setValue(2)
+    check(pump(app, lambda: split_tab.btn_run.isEnabled()), "恢复正确表头后重新允许拆分")
 
     # 快速连续更换文件：新文件的扫描不应被上一份文件的扫描挡住
     split_tab.file_picker.set_file(sales)
@@ -610,6 +616,8 @@ def test_scan_does_not_reset_progress(app, window, root) -> None:
         check(pump(app, lambda: not window.split_tab.scan_runner.busy, timeout_ms=8000), "扫描任务已结束")
         check("30%" in window.log_panel.progress_bar.format(), "扫描结束后主任务的进度条没有被重置")
         check(wait_idle(app, window), "主任务完成")
+        check(window.split_tab.column_combo.count() > 0 and window.split_tab.column_combo.isEnabled(),
+              "合并期间完成的工作表扫描仍会读取拆分列并在空闲后启用")
     check(window.log_panel.progress_bar.format() == "就绪", "主任务结束后进度条回到「就绪」")
 
 
@@ -829,9 +837,15 @@ def test_motion_and_new_ux_interactions(app, root) -> None:
     rn._on_execute()
     check(wait_idle(app, window), "重命名执行完成")
     check(rn.btn_undo.isEnabled() is True, "重命名完成后启用「撤销上次」按钮")
+    extra = os.path.join(undo_dir, "新增.xlsx")
+    with open(extra, "wb") as fh:
+        fh.write(b"test")
+    rn.file_panel.set_files([extra, *rn.file_panel.files()])
     rn._on_undo()
     check(wait_idle(app, window), "一键撤销完成")
-    check(sorted(os.listdir(undo_dir)) == ["Alpha.xlsx", "Beta.xlsx"], "撤销后磁盘文件名完整还原")
+    check(sorted(os.listdir(undo_dir)) == ["Alpha.xlsx", "Beta.xlsx", "新增.xlsx"], "撤销后磁盘文件名完整还原")
+    check([os.path.basename(p) for p in rn.file_panel.files()] == ["新增.xlsx", "Alpha.xlsx", "Beta.xlsx"],
+          "撤销保留后来加入的文件及列表顺序")
     check(rn.btn_undo.isEnabled() is False, "撤销后禁用「撤销上次」防止重复撤销")
 
     window.runner.shutdown(3000)
