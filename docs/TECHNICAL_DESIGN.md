@@ -44,6 +44,8 @@ PrismSheet/
 │   ├── style_utils.py           # openpyxl 样式保真拷贝（copy.copy 深拷贝）、合并区域迁移、被切断合并的补齐
 │   ├── sheet_scan.py            # 轻量结构扫描：只读合并区域与非空行（供极速引擎使用）
 │   ├── merger.py                # 模块一：多表合并（4 种组合 + 全部工作表合并 + 公式策略）
+│   ├── clean_rules.py           # 空白处理、金额和日期识别、按列规则
+│   ├── cleaner.py               # 整理扫描、文件快照、空行列处理与另存
 │   ├── comparer.py              # 两表匹配、异常键隔离与报告生成
 │   ├── splitter.py              # 模块二：按列值分组或整表导出，共用暂存与命名保护
 │   └── renamer.py               # 模块三：批量重命名（预览计划 + 大小写 + 冲突判定 + 两阶段执行 + 安全撤销）
@@ -52,6 +54,7 @@ PrismSheet/
 │   ├── base.py                  # BaseWorker 模板：Reporter → Signal、异常翻译、协作式取消、终止信号保证
 │   ├── merge_worker.py          # MergeWorker + MergeHeaderDetectWorker
 │   ├── split_worker.py          # SplitWorker + SheetScanWorker + ColumnScanWorker + HeaderDetectWorker + SplitPreviewWorker
+│   ├── clean_worker.py          # CleanScanWorker + CommonSheetsWorker + CleanWorker
 │   ├── compare_worker.py        # HeaderWorker + CompareWorker
 │   ├── rename_worker.py         # RenamePreviewWorker + RenameExecuteWorker
 │   └── runner.py                # TaskRunner：调度、忙碌态、结果回调、接力启动、线程安全销毁
@@ -65,6 +68,7 @@ PrismSheet/
 │   ├── widgets.py               # BentoCard / BentoGrid / 响应式滚动区 + 文件输入（排序/移序/过滤）与可折叠导出日志组件
 │   ├── merge_tab.py             # 模块一页面（含自动识别表头、全部 Sheet 合并、快捷命名筹码、公式校验）
 │   ├── split_tab.py             # 模块二页面（含 Sheet/列联动、模糊搜索列、自动识别表头、实时分组预览）
+│   ├── clean_tab.py             # 数据整理页及按列预览窗口
 │   ├── compare_tab.py           # 两表比对页面
 │   ├── rename_tab.py            # 模块三页面（预览表 + 冲突拦截 + 快捷筹码/大小写/实时预览 + 执行后刷新与撤销）
 │   └── main_window.py           # WorkspaceTabs + 底部可折叠日志 + 全局快捷键与忙碌态 + 关闭前等待线程
@@ -76,10 +80,11 @@ PrismSheet/
 │   ├── test_edge_cases.py       # 极端脏数据回归（6 个用例，含双引擎子场景）
 │   ├── test_final_audit.py      # 独立终审边界回归（10 个用例，含双引擎子场景）
 │   ├── test_formula_and_validation.py  # 公式求值/拦截、非法输入清洗、全部工作表合并与安全撤销回归（10 个用例）
+│   ├── test_cleaner.py          # 数据整理规则与工作簿回读（18 个用例）
 │   ├── test_compare.py          # 比对报告、数据类型、异常与取消测试
 │   ├── test_worksheet_split.py  # 整表选择、输出保护、公式与取消
 │   ├── test_regressions.py      # V1.4.1 跨模块回归（18 个用例）
-│   └── test_ui_smoke.py         # UI 冒烟测试（416 项断言，含 Bento 重排、遮挡、M3 动效、Material 控件与完整业务流程）
+│   └── test_ui_smoke.py         # UI 冒烟测试（470 项断言，含 Bento 重排、遮挡、M3 动效、Material 控件与完整业务流程）
 ├── build/                       # PyInstaller 分析缓存与中间文件（自动生成）
 ├── dist/                        # onedir 打包产物目录（PrismSheet/PrismSheet.exe 及运行依赖）
 └── docs/
@@ -108,14 +113,15 @@ flowchart TB
         MW["MainWindow<br/>关闭前等待全部线程退出"]
         MT["MergeTab<br/>多表合并"]
         ST["SplitTab<br/>表格拆分"]
+        CL["CleanTab<br/>数据整理"]
         CT["CompareTab<br/>两表比对"]
         RT["RenameTab<br/>批量重命名"]
         TH["theme.py<br/>语义令牌 / MaterialStyle / 双主题 QSS"]
         BG["BentoCard + BentoGrid<br/>显式坐标 / 双栏与单列重排"]
         LP["LogPanel<br/>状态 + 进度条 + 只读日志（等宽字体）"]
-        MW --> BG --> MT & ST & RT & CT
+        MW --> BG --> MT & ST & RT & CT & CL
         TH -.-> BG
-        MT & ST & RT & CT --> LP
+        MT & ST & RT & CT & CL --> LP
     end
 
     subgraph W["workers/ 线程层"]
@@ -134,18 +140,27 @@ flowchart TB
         MG["merger.py"]
         SP["splitter.py"]
         RN["renamer.py"]
+        CR["cleaner.py + clean_rules.py"]
         CP["comparer.py"]
-        CM --> MG & SP & RN & CP
+        CM --> MG & SP & RN & CP & CR
         SU --> MG & SP
         SS --> SP
     end
 
-    MT & ST & RT & CT -->|"构造参数对象"| RUN
-    ST & CT -->|"读 Sheet / 读列名"| SCAN
-    BW -->|"调用业务函数"| MG & SP & RN & CP
+    MT & ST & RT & CT & CL -->|"构造参数对象"| RUN
+    ST & CT & CL -->|"读 Sheet / 读列名"| SCAN
+    BW -->|"调用业务函数"| MG & SP & RN & CP & CR
     SIG -->|"QueuedConnection"| LP
-    SIG -->|"结果回调"| MT & ST & RT & CT
+    SIG -->|"结果回调"| MT & ST & RT & CT & CL
 ```
+
+#### 数据整理流程
+
+`CleanScanWorker` 逐文件读入工作簿，扫描已存储单元格。默认从前 20 行中选靠前且非空列数达到最大值 80% 的候选行，跳过单格合并标题。首表为空时通过 `CommonSheetsWorker` 补充可选表名。文件列表或表头改变时取消旧任务，用代次校验拦截过期回调。
+
+`Profile` 仅保留统计和一份样例，不缓存整本数据。每张表独立推断转换类型，唯一字段名跨文件复用手动规则，重复或空表头再加列号区分。预览和写出共用 `convert`。金额先检查分组和有效位，日期按年在前的明确形式解析。纯文本即使整理后以等号开头，也强制写为字符串。
+
+`CleanWorker` 检查文件大小、修改时间和文件标识后重读。旧版 XLS 经 xlrd 读取缓存、合并区域、可见性和列宽，其他工作簿保留公式。工作簿内有坐标依赖时禁用行列移动，冻结窗格只在删除会影响冻结范围时触发保护。空行列在整理前判定，压缩时同步迁移合并范围及行列尺寸。该路径使用 openpyxl 的稀疏单元格集合，升级依赖时须复测。逐文件原子写出，已完成文件不回滚。
 
 #### 两表比对流程
 
@@ -612,7 +627,7 @@ apply_theme(app, "constructivist")     # Material 3 深色 Bento（兼容别名 
 1. 在 `ui/` 中实现 `WorkspacePage` 子类，调用 `super().__init__(runner, parent)`。使用 `self.bento_grid.add_card()` 安排卡片，再调用一次 `self._mount_grid()`。位置从 0 开始，12 列网格会检查跨行重叠和越界，测高与重排使用同一套规则。
 2. 按需实现 `receive_paths()`、`save_settings()` 和 `set_busy()`。主任务使用 `self.runner`，后台探测使用独立的 `self.scan_runner`。有防抖定时器时在 `shutdown_scans()` 先停计时，再返回父类的关闭结果。
 3. 在 `ui/catalog.py` 导入页面并向 `PAGES` 添加 `PageSpec`。标识唯一，清单顺序决定导航顺序。可选的 1 至 9 数字快捷键绑定页面实例，重排时无需改键。主窗口自动生成导航、快捷键提示及关于说明，并分发粘贴、忙碌状态、配置保存和退出检查。
-4. 导航超宽时只有标签行可水平滚动，当前标签自动进入可视区域。正式清单包含合并、拆分、重命名和两表比对。测试额外注入 12 个临时页面，验证 16 页下的导航、粘贴、忙碌状态与退出流程。
+4. 导航超宽时只有标签行可水平滚动，当前标签自动进入可视区域。正式清单包含合并、拆分、重命名、两表比对和数据整理。测试额外注入 12 个临时页面，验证 17 页下的导航、粘贴、忙碌状态与退出流程。
 
 #### 公共组件
 
@@ -633,16 +648,17 @@ apply_theme(app, "constructivist")     # Material 3 深色 Bento（兼容别名 
 标题/正文/辅助文字形成 22/15/13/12px 层级。按钮分为 Filled、Tonal、Quiet、Chip 四种层级，
 预览摘要与拆分预览条使用 `idle / success / warn / danger` 状态。
 
-### 9.2 四页网格与响应式规则
+### 9.2 五页网格与响应式规则
 
 | 页面 | 宽屏布局（12 列） | 窄屏阅读顺序 |
 | --- | --- | --- |
 | 合并 | 文件 7 列并跨两行；方式/样式校验各占右侧 5 列；输出占 12 列 | 文件 → 方式 → 样式校验 → 输出 |
 | 拆分 | 源文件 12 列；拆分依据与选表 6 列 + 拆分方式与校验 6 列；输出占 12 列 | 源文件 → 拆分依据 → 方式校验 → 输出 |
 | 重命名 | 文件 5 列 + 规则 7 列；安全预览 12 列 | 文件 → 规则 → 安全预览 |
+| 数据整理 | 待整理文件与整理规则各 6 列，输出 12 列 | 文件 → 整理规则及按列预览 → 输出 |
 | 两表比对 | 原表与新表各 6 列，关键字段与比对字段各 6 列，输出 12 列 | 原表 → 新表 → 关键字段 → 比对字段 → 报告 |
 
-网格内容宽度小于 960px 时切换单列。默认 `1240×860` 下四页、两套主题均无需页级滚动；
+网格内容宽度小于 960px 时切换单列。默认 `1240×860` 下五页、两套主题均无需页级滚动；
 最小 `980×680` 下保留纵向滚动且无横向滚动与任何控件越界遮挡。
 底部日志宽屏为 152px（折叠态 48px），宽度不足 640px 时为 192px 并把控制按钮换成两行。
 重命名预览表监听视口尺寸变化，原文件名与新文件名列自动均分剩余宽度，状态列保持 120～180px；
@@ -721,12 +737,13 @@ powershell -File .\build.ps1
 
 ### 10.4 打包后的自检清单
 
-1. 双击 `dist\PrismSheet\PrismSheet.exe` 能正常打开四个页签；
+1. 双击 `dist\PrismSheet\PrismSheet.exe` 能正常打开五个页签；
 2. 拖入文件夹能扫描出文件；
 3. 勾选「保留原表样式」跑一次合并，确认样式没丢；
 4. 拆分一次含空值的列，确认出现 `未分类`；
 5. 重命名先预览、制造一次冲突，确认按钮被禁用。
 6. 两表比对选组合键，核对报告中的源行号和变更值。
+7. 用 Ctrl+5 导入导出表，核对推荐列、按列预览、保留的编号和回读的金额及日期类型。
 
 ---
 
@@ -772,7 +789,10 @@ python -m venv .venv
 # V1.4.1 回归，覆盖类型保留、公式与日期、合并分组、保存冲突及失败回滚
 .venv\Scripts\python.exe tests\test_regressions.py
 
-# UI 冒烟：416 项断言（无头模式，含中文字形、Material 控件、M3 动效、Bento 重排、遮挡检查与完整业务流程）
+# 数据整理
+.\.venv\Scripts\python.exe tests\test_cleaner.py
+
+# UI 冒烟：470 项断言（无头模式，含中文字形、Material 控件、M3 动效、Bento 重排、遮挡检查与完整业务流程）
 .venv\Scripts\python.exe tests\test_ui_smoke.py
 
 # 生成演示样本
@@ -780,7 +800,7 @@ python -m venv .venv
 ```
 
 八套测试都**不依赖 pytest**，请使用上述 `.venv` Python 命令直接运行。
-`test_core.py` 与 `test_ui_smoke.py` 使用自带测试入口，其余六套使用标准库 `unittest`。V1.4.1 共包含 84 个非界面用例和 416 项界面断言。
+`test_core.py` 与 `test_ui_smoke.py` 使用自带测试入口，其余七套使用标准库 `unittest`。V1.5.0 共包含 102 个非界面用例和 470 项界面断言。
 临时文件默认放在系统临时目录；如需指定位置，设置环境变量 `PRISMSHEET_TEST_TMP`：
 
 ```powershell
