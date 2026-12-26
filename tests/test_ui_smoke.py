@@ -138,9 +138,9 @@ def test_window_and_theme(app, window) -> None:
     print("\n=== 主窗口与主题 ===")
     check(isinstance(window.tabs, WorkspaceTabs), "使用 M3 分段胶囊工作区切换器 WorkspaceTabs")
     check(isinstance(window.tabs.tabBar(), MaterialSegmentedBar), "顶部导航为 MaterialSegmentedBar")
-    check(window.tabs.count() == 4, "四个页签")
+    check(window.tabs.count() == 5, "五个页签")
     check(window.merge_tab is window.tabs.widget(0), "页签顺序：合并 → 拆分 → 重命名")
-    for index, name in enumerate(("合并", "拆分", "重命名", "两表比对")):
+    for index, name in enumerate(("合并", "拆分", "重命名", "两表比对", "数据整理")):
         window.tabs.setCurrentIndex(index)
         app.processEvents()
         check(window.tabs.currentIndex() == index, f"{name}页签可正常切换")
@@ -271,7 +271,8 @@ def test_theme_toggle_and_narrow_log_controls(app, window) -> None:
 def test_responsive_layout_and_theme_interactions(app, window) -> None:
     print("\n=== Bento 响应式布局 · 双主题 · 遮挡检查 ===")
     tabs = (("合并", window.merge_tab), ("拆分", window.split_tab),
-            ("整表拆分", window.split_tab), ("重命名", window.rename_tab), ("比对", window.pages["compare"]))
+            ("整表拆分", window.split_tab), ("重命名", window.rename_tab), ("比对", window.pages["compare"]),
+            ("整理", window.pages["clean"]))
     for name, tab in tabs:
         check(tab.findChild(QScrollArea) is not None and hasattr(tab, "bento_grid"),
               f"{name}页使用复用 BentoGrid 与纵向滚动容器")
@@ -884,7 +885,7 @@ def test_workspace_extension(app) -> None:
     try:
         nav = window.tabs._navigation
         scroll = nav.horizontalScrollBar()
-        check(window.width() == 980 and scroll.isVisible(), "16 个页面仅导航行滚动，主窗口不被撑宽")
+        check(window.width() == 980 and scroll.isVisible(), "17 个页面仅导航行滚动，主窗口不被撑宽")
         shortcut = next(s for s in window.findChildren(QShortcut) if s.key().toString() == "Ctrl+1")
         shortcut.activated.emit()
         app.processEvents()
@@ -903,7 +904,7 @@ def test_workspace_extension(app) -> None:
         check(first.isEnabled(), "新页面随任务结束恢复")
         for index in range(window.tabs.count()):
             nav.bar.setTabText(index, "短")
-        window.resize(1680, 860)
+        window.resize(nav.bar.sizeHint().width() + 90, 860)
         app.processEvents()
         check(not scroll.isVisible() and nav.height() == nav.bar.height(), "标签缩短且宽度足够时收回滚动条高度")
         grid = first.bento_grid
@@ -959,6 +960,64 @@ def test_compare(app, window, root):
     window.tabs.setCurrentIndex(0)
 
 
+def test_clean(app, window, root):
+    import openpyxl
+    from ui.clean_tab import ColumnDialog
+
+    tab = window.pages["clean"]
+    next(s for s in window.findChildren(QShortcut) if s.key().toString() == "Ctrl+5").activated.emit()
+    check(window.tabs.currentWidget() is tab, "Ctrl+5 打开数据整理")
+    path = os.path.join(root, "清理测试.xlsx")
+    book = openpyxl.Workbook()
+    ws = book.active
+    ws.append(["项目名称", "预算价", "日期", "编号"])
+    ws.append([" 甲 乙\n丙 ", "1,000.12", "2024年2月29日", "001"])
+    book.create_sheet("附表").append(["不处理"])
+    book.save(path)
+    book.close()
+    tab.receive_paths([path])
+    check(not tab.run_button.isEnabled(), "扫描中禁止执行")
+    check(pump(app, lambda: tab.run_button.isEnabled()), "整理完成首次扫描")
+    check("数字 1 列" in tab.summary.text() and "日期 1 列" in tab.summary.text(), "自动识别金额日期")
+    check(tab.sheet.count() == 4, "支持选择同名表、首表与全部工作表")
+    dialog = ColumnDialog(tab)
+    dialog.show()
+    app.processEvents()
+    dialog.space.setCurrentIndex(dialog.space.findData("all"))
+    dialog.line.setCurrentIndex(dialog.line.findData("space"))
+    check(dialog.after.text() == "甲乙·丙", "空格及换行调整实时预览")
+    dialog.table.setCurrentCell(1, 0)
+    check(dialog.after.text() == "1,000.12", "金额预览")
+    dialog.table.setCurrentCell(2, 0)
+    check(dialog.after.text() == "2024-02-29", "日期预览")
+    tab.rules = dialog.rules
+    dialog.close()
+    tab.directory.setText(root)
+    tab.run_button.click()
+    check(wait_idle(app, window) and os.path.isfile(tab.last_path), "后台整理完成")
+    book = openpyxl.load_workbook(tab.last_path)
+    check(book.active["A2"].value == "甲乙 丙" and book.active["B2"].value == 1000.12
+          and book.active["C2"].is_date and book.active["D2"].value == "001", "输出符合按列规则")
+    book.close()
+    tab.sheet.setCurrentIndex(1)
+    check(pump(app, lambda: bool(tab.plans)) and len(tab.plans[0].sheets) == 2, "扫描全部工作表")
+    tab.header.setValue(2)
+    tab.file_panel.clear()
+    check(not tab.run_button.isEnabled() and not tab.rules and not tab.plans, "清空时取消过期扫描与规则")
+    book = openpyxl.Workbook()
+    book.create_sheet("有效表").append(["金额"])
+    book.save(path)
+    book.close()
+    tab.header.setValue(0)
+    tab.receive_paths([path])
+    check(pump(app, lambda: tab.sheet.count() == 4) and not tab.run_button.isEnabled(),
+          "首表为空时仍列出可切换的工作表")
+    tab.sheet.setCurrentIndex(tab.sheet.findData("有效表"))
+    check(pump(app, lambda: tab.run_button.isEnabled()), "切换至有效表后恢复")
+    tab.file_panel.clear()
+    window.tabs.setCurrentIndex(0)
+
+
 def main() -> int:
     stub_dialogs()
     # 必须在 QApplication 之前设置；否则 Qt 可能已初始化 QSettings，
@@ -1007,6 +1066,7 @@ def main() -> int:
         test_scan_does_not_reset_progress(app, window, root)
         test_rename_flow(app, window, root)
         test_compare(app, window, root)
+        test_clean(app, window, root)
 
         # 正常关闭：没有任务时立即返回
         check(window.close(), "空闲状态下可以正常关闭窗口")
