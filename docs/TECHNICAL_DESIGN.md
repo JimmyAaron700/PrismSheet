@@ -74,11 +74,12 @@ PrismSheet/
 ├── tests/
 │   ├── test_core.py             # core 层自动化测试（27 个用例 / 264 项断言，自包含造数）
 │   ├── test_edge_cases.py       # 极端脏数据回归（6 个用例，含双引擎子场景）
-│   ├── test_final_audit.py      # 独立终审边界回归（5 个用例，含双引擎子场景）
+│   ├── test_final_audit.py      # 独立终审边界回归（10 个用例，含双引擎子场景）
 │   ├── test_formula_and_validation.py  # 公式求值/拦截、非法输入清洗、全部工作表合并与安全撤销回归（10 个用例）
 │   ├── test_compare.py          # 比对报告、数据类型、异常与取消测试
 │   ├── test_worksheet_split.py  # 整表选择、输出保护、公式与取消
-│   └── test_ui_smoke.py         # UI 冒烟测试（410 项断言，含 Bento 重排、遮挡、M3 动效、Material 控件与完整业务流程）
+│   ├── test_regressions.py      # V1.4.1 跨模块回归（18 个用例）
+│   └── test_ui_smoke.py         # UI 冒烟测试（416 项断言，含 Bento 重排、遮挡、M3 动效、Material 控件与完整业务流程）
 ├── build/                       # PyInstaller 分析缓存与中间文件（自动生成）
 ├── dist/                        # onedir 打包产物目录（PrismSheet/PrismSheet.exe 及运行依赖）
 └── docs/
@@ -152,7 +153,9 @@ flowchart TB
 
 `core/comparer.py` 先审查公式，按源行号读取数据。组合键是带类型的元组，避免分隔符碰撞和布尔值与数值混淆。原表和新表各建一个索引，取重复键的并集隔离两侧记录。仅唯一匹配的行进入字段比对，按列名映射位置。空键单列，单侧列在概览提示。`fields=None` 表示全部非键同名字段，空元组仅检查增删与异常。
 
-两侧记录及键索引驻留内存。六张报告表通过 `stream_workbook` 逐行写出，文本强制使用字符串类型。输出前检查 Excel 行列限制，先写同目录临时文件，成功后原子替换。取消或出错清理临时文件。
+两侧记录及键索引驻留内存。六张报告表通过 `stream_workbook` 逐行写出，文本强制使用字符串类型。输出前检查 Excel 行列限制，先写同目录临时文件，提交时禁止覆盖同名文件。取消或出错清理临时文件。
+
+表头预览和执行共用公式求值结果的读取规则。无缓存的日期、时间和时长公式按工作簿日期系统和单元格格式转换。比对时，公式返回的空字符串与 Excel 保存后读到的空值一致，纯文本中的空格仍然保留。
 
 ### 2.2 一次合并任务的时序
 
@@ -176,7 +179,7 @@ sequenceDiagram
         W-->>R: signals.log / signals.progress
         R-->>T: LogPanel.append / set_progress（主线程）
     end
-    C->>C: 原子写出（临时文件 → os.replace）
+    C->>C: 原子写出（临时文件 → 按覆盖策略提交）
     C-->>W: MergeResult
     W-->>R: signals.succeeded(result)
     R->>T: on_success(result)
@@ -218,14 +221,14 @@ flowchart LR
 | 维度 | 极速模式（pandas） | 保真模式（openpyxl） |
 | --- | --- | --- |
 | 触发方式 | 不勾选「保留原表样式」 | 勾选「保留原表样式」 |
-| 读取 | `pd.read_excel`（按真实格式选引擎） | `load_workbook(data_only=True)` |
+| 读取 | openpyxl 只读模式或 xlrd 逐行取值，构建 DataFrame | `load_workbook(data_only=True)` |
 | 值 | ✅ | ✅ |
 | 字体 / 底色 / 边框 / 对齐 | ❌ | ✅（`copy.copy` 深拷贝） |
 | 数字格式 | ❌（按输出值类型写入） | ✅ |
 | 列宽 / 行高 / 隐藏 | ❌ | ✅ |
 | 合并单元格 | 仅用于识别分组（见第 4 节） | ✅（含跨行映射） |
 | 冻结窗格 / 网格线 / 标签颜色 | ❌ | ✅ |
-| 公式 | 读取缓存值 | 读取缓存值（`data_only=True`） |
+| 公式 | 缓存优先，缺失时本地求值 | 缓存优先，缺失时本地求值 |
 | 速度 | 跳过样式复制，逐行写出 | 逐单元格拷贝，受样式复杂度影响 |
 | 内存 | 读入 DataFrame，输出使用 write_only | 整表载入 Workbook 对象 |
 
@@ -252,7 +255,7 @@ WPS、网页导出经常把 xlsx 内容存成 `.xls`（或反过来）。只看�
    - 优先使用 Excel 已保存的缓存值；对于缺少缓存的公式，调用 `core/formula_engine.py`（纯 Python 词法+递归下降 AST 求值，无 `eval`/`exec`，限制最大深度 64、最大步数 25000，支持常用数学/聚合/逻辑/文本/查找/日期函数及跨表引用）计算实际结果并注入读写流水线；
    - 遇到 `#DIV/0!` / `#REF!` / `#N/A` 等错误单元格、循环引用、外部工作簿链接或未知函数时，按策略执行：默认 `evaluate_or_block` 精确报告坐标并阻止执行（且在合并批处理中不被跳坏文件逻辑吞掉）；`evaluate_or_warn` 写详细告警后继续；`block_all` 严禁任意含公式的工作表。
 4. **表格非法输入与文本注入防护**：
-   - `read_dataframe()` 启用 `keep_default_na=False, na_values=[""]`，保证 `"NA"`、`"NULL"`、`"None"` 等合法业务字符串不被 pandas 误吞为 `NaN`；
+   - `read_dataframe()` 先读取原始单元格，再用 `dtype=object` 构建 DataFrame，保留 `"NA"`、`"NULL"`、`"None"` 等文本，并区分布尔值和数字 0/1。比对和极速模式复用 `iter_table_rows()`，工作表索引均排除独立图表页。
    - 写出阶段（`stream_frames()` 与 `style_utils.copy_cell()`）统一通过 `sanitize_cell_value()` 剥离 XML 1.0 非法控制字符、将 `inf` 清空并安全截断超过 32,767 字符的文本，防止触发 `IllegalCharacterError`；同时对以 `=` 开头的纯文本强制设置 `cell.data_type = "s"`，杜绝普通文本（如 `=待核对`）或潜在公式注入串被转成可执行公式；
    - `is_encrypted_ole()` 识别包含 `EncryptedPackage` / `EncryptionInfo` 流的加密 Office 文档（含加密 `.xlsx`），给出中文解密提示而非误报为损坏文件。
 5. **条件格式 / 数据验证 / 图表 / 图片 / 批注 / 超链接不保留**。保真模式只覆盖
@@ -537,7 +540,7 @@ PrismSheetError                # 基类，UI 层只需捕获它
 ### 7.2 原子写出（`atomic_output`）
 
 所有输出（合并结果、拆分结果）都先写到同目录下的临时文件
-`.prismsheet_out_<随机串>.xlsx`，成功后再 `os.replace` 成目标文件。
+`.prismsheet_out_<随机串>.xlsx`，成功后通过 `publish_output` 提交。Windows 默认使用 `os.rename`，在生成期间出现同名文件时停止提交并保留对方文件。只有允许覆盖或写入私有暂存目录时才使用 `os.replace`。
 
 | 场景 | 结果 |
 | --- | --- |
@@ -554,7 +557,7 @@ PrismSheetError                # 基类，UI 层只需捕获它
 | 输出文件已存在 | 同上，**不静默覆盖** |
 | 拆分出同名文件（列值清洗后撞名，或目录里已有同名文件） | 追加 ` (n)`，并分别给出准确的原因提示 |
 | 重命名目标已存在 | 标记 `conflict` → 预览表标红 → **阻止执行** |
-| 重命名链式/互换/循环（占用者自身也会改名） | 两阶段重命名（先全部改临时名，再改目标名），失败整体回滚 |
+| 重命名链式/互换/循环（占用者自身也会改名） | 两阶段重命名，失败时尝试整体回滚。原路径被占用或文件标识变化时保留现场并记录位置 |
 
 ---
 
@@ -576,7 +579,7 @@ PrismSheetError                # 基类，UI 层只需捕获它
 
 * 正则**语法**错误（如输入 `[`）与**替换串**错误（如 `\1` 引用了不存在的分组、`\g<名字>` 无此组名）
   都在 `validate()` 阶段被捕获并翻译成中文提示，不会闪退；
-* 新名称为空、含非法字符或控制字符、以点或空格结尾、命中 Windows 保留名、超过 255 字符 → 标记为"规则错误"，不执行；
+* 新名称为空、含非法字符或控制字符、以点或空格结尾、命中 Windows 保留名、文件名超过 255 或 Windows 完整路径超过 259 个 UTF-16 代码单元时，标记为规则错误并阻止执行。
 * `execute_plan()` 在真正改名前会**再复核一次**磁盘状态：预览之后才出现的同名文件会让任务直接拒绝执行，
   而不是改到一半再回滚。
 
@@ -766,15 +769,18 @@ python -m venv .venv
 .venv\Scripts\python.exe tests\test_worksheet_split.py
 .venv\Scripts\python.exe tests\test_compare.py
 
-# UI 冒烟：410 项断言（无头模式，含中文字形、Material 控件、M3 动效、Bento 重排、遮挡检查与完整业务流程）
+# V1.4.1 回归，覆盖类型保留、公式与日期、合并分组、保存冲突及失败回滚
+.venv\Scripts\python.exe tests\test_regressions.py
+
+# UI 冒烟：416 项断言（无头模式，含中文字形、Material 控件、M3 动效、Bento 重排、遮挡检查与完整业务流程）
 .venv\Scripts\python.exe tests\test_ui_smoke.py
 
 # 生成演示样本
 .venv\Scripts\python.exe scripts\make_sample_data.py sample_data
 ```
 
-七套测试都**不依赖 pytest**，请使用上述 `.venv` Python 命令直接运行；
-`test_core.py` 与 `test_ui_smoke.py` 使用自带测试入口，`test_edge_cases.py`、`test_final_audit.py`、`test_worksheet_split.py`、`test_compare.py` 与 `test_formula_and_validation.py` 使用标准库 `unittest`。
+八套测试都**不依赖 pytest**，请使用上述 `.venv` Python 命令直接运行。
+`test_core.py` 与 `test_ui_smoke.py` 使用自带测试入口，其余六套使用标准库 `unittest`。V1.4.1 共包含 84 个非界面用例和 416 项界面断言。
 临时文件默认放在系统临时目录；如需指定位置，设置环境变量 `PRISMSHEET_TEST_TMP`：
 
 ```powershell
