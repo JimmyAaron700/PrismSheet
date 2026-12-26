@@ -19,7 +19,7 @@ class PageSpec:
 
 PAGES = (
     PageSpec("merge", "多表合并", MergeTab, "单 Sheet 纵向合并 / 多 Sheet 工作簿 / 合并全部工作表", 1),
-    PageSpec("split", "按列拆分", SplitTab, "独立文件 / 多 Sheet 工作簿 / 模糊搜索列与实时分组预览", 2),
+    PageSpec("split", "表格拆分", SplitTab, "按列值分组 / 按工作表拆成独立文件", 2),
     PageSpec("rename", "批量重命名", RenameTab, "前缀/后缀/替换/大小写/序号/实时预览/安全撤销", 3),
 )
 

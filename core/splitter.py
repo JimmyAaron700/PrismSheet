@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""core.splitter —— 模块二：按列拆分。
+"""core.splitter —— 模块二：按列或工作表拆分。
 
 拆分口径：
 * 依据列的唯一值分组，空值统一归入 ``未分类``，**绝不丢行**；
@@ -15,11 +15,15 @@
 from __future__ import annotations
 
 import os
+from contextlib import closing
+from copy import copy
 from dataclasses import dataclass, field, replace
 from tempfile import TemporaryDirectory
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+import openpyxl
 import pandas as pd
+import xlrd
 from openpyxl import Workbook
 
 from .common import (
@@ -28,6 +32,8 @@ from .common import (
     ExcelFileError,
     PrismSheetError,
     Reporter,
+    _open_xls,
+    xlsx_input,
     atomic_output,
     ensure_dir,
     format_sheet_name,
@@ -45,10 +51,12 @@ from .common import (
 )
 from .excel_guard import (
     FORMULA_EVALUATE_OR_BLOCK, SplitCache, inherit_vertical_merges,
-    inspect_and_resolve_sheet, read_split_frame,
+    inspect_and_resolve_sheet, read_split_frame, sanitize_cell_value,
 )
 from .merger import XLS_STYLE_HINT
 from .style_utils import (
+    copy_cell_style,
+    copy_row_height,
     copy_column_widths,
     copy_merged_ranges,
     copy_merged_ranges_mapped,
@@ -61,6 +69,7 @@ from .style_utils import (
 
 MODE_FILES = "files"
 MODE_SHEETS = "sheets"
+MODE_WORKSHEETS = "worksheets"
 
 # Windows 传统 MAX_PATH 为 260（含结尾空字符）。给自动追加的“ (n)”等后缀
 # 预留 16 字符，避免初始文件名刚好合法、防重名后又越界。
@@ -104,6 +113,7 @@ class SplitOptions:
     allow_overwrite: bool = False
     formula_policy: str = FORMULA_EVALUATE_OR_BLOCK
     cache: Optional[SplitCache] = None
+    selected_sheets: Optional[Sequence[str]] = None
 
 
 @dataclass
@@ -119,6 +129,8 @@ class SplitResult:
     warnings: List[str] = field(default_factory=list)
 
     def describe(self) -> str:
+        if self.mode == MODE_WORKSHEETS:
+            return f"拆分完成，已导出 {self.groups} 张工作表" + ("（旧版 .xls 仅保留数据）" if self.degraded else "")
         mode = "独立文件" if self.mode == MODE_FILES else "多 Sheet 工作簿"
         parts = [f"拆分完成（{mode}）", f"共 {self.groups} 组", f"数据行 {self.rows_total} 行"]
         if self.inherited_rows:
@@ -138,14 +150,15 @@ def split_file(options: SplitOptions, reporter: Optional[Reporter] = None) -> Sp
     source = str(options.source_path or "").strip()
     if not source or not os.path.isfile(source):
         raise ExcelFileError(f"源文件不存在：{source or '(未选择)'}")
-    if options.header_row < 1:
+    by_sheet = options.mode == MODE_WORKSHEETS
+    if not by_sheet and options.header_row < 1:
         raise PrismSheetError("表头行号必须大于等于 1")
-    if not options.split_column:
+    if not by_sheet and not options.split_column:
         raise PrismSheetError("请选择拆分依据列")
-    if options.mode not in (MODE_FILES, MODE_SHEETS):
+    if options.mode not in (MODE_FILES, MODE_SHEETS, MODE_WORKSHEETS):
         raise PrismSheetError(f"未知的拆分模式：{options.mode}")
 
-    if options.mode == MODE_FILES:
+    if options.mode == MODE_FILES or by_sheet:
         if not options.output_dir:
             raise PrismSheetError("请指定输出目录")
         ensure_dir(options.output_dir)
@@ -154,32 +167,39 @@ def split_file(options: SplitOptions, reporter: Optional[Reporter] = None) -> Sp
             raise PrismSheetError("请指定输出工作簿路径")
         ensure_dir(os.path.dirname(options.output_path) or ".")
 
-    keep_style = bool(options.keep_style)
-    degraded = False
-    if keep_style and is_xls_file(source):
-        reporter.warn(XLS_STYLE_HINT)
-        keep_style = False
-        degraded = True
+    if by_sheet:
+        engine = _split_worksheets
+        sheet_name = ""
+        degraded = is_xls_file(source)
+        if degraded:
+            reporter.warn(XLS_STYLE_HINT)
+    else:
+        keep_style = bool(options.keep_style)
+        degraded = False
+        if keep_style and is_xls_file(source):
+            reporter.warn(XLS_STYLE_HINT)
+            keep_style = False
+            degraded = True
 
-    sheet_names = read_sheet_names(source)
-    if not sheet_names:
-        raise ExcelFileError("工作簿中没有任何工作表")
-    if options.sheet_name and options.sheet_name not in sheet_names:
-        raise ExcelFileError(f"未找到工作表「{options.sheet_name}」，请重新选择")
-    sheet_name = options.sheet_name or sheet_names[0]
+        sheet_names = read_sheet_names(source)
+        if not sheet_names:
+            raise ExcelFileError("工作簿中没有任何工作表")
+        if options.sheet_name and options.sheet_name not in sheet_names:
+            raise ExcelFileError(f"未找到工作表「{options.sheet_name}」，请重新选择")
+        sheet_name = options.sheet_name or sheet_names[0]
 
-    reporter.info(
-        "拆分依据：{} / Sheet「{}」/ 列「{}」/ 表头行 {} / 引擎：{}".format(
-            os.path.basename(source),
-            sheet_name,
-            options.split_column,
-            options.header_row,
-            "openpyxl 保真" if keep_style else "pandas 极速",
+        reporter.info(
+            "拆分依据：{} / Sheet「{}」/ 列「{}」/ 表头行 {} / 引擎：{}".format(
+                os.path.basename(source),
+                sheet_name,
+                options.split_column,
+                options.header_row,
+                "openpyxl 保真" if keep_style else "pandas 极速",
+            )
         )
-    )
 
-    engine = _split_fidelity if keep_style else _split_fast
-    if options.mode == MODE_FILES:
+        engine = _split_fidelity if keep_style else _split_fast
+    if options.mode == MODE_FILES or by_sheet:
         # 先在同卷临时目录生成全部分组，取消或写入失败不会留下前几组结果。
         with io_guard(options.output_dir), TemporaryDirectory(
             dir=options.output_dir, prefix=".prism_"
@@ -209,6 +229,141 @@ def split_file(options: SplitOptions, reporter: Optional[Reporter] = None) -> Sp
     return result
 
 
+@dataclass(frozen=True)
+class SheetChoice:
+    name: str
+    hidden: bool
+    empty: bool
+
+    @property
+    def recommended(self) -> bool:
+        return not self.hidden and not self.empty
+
+
+def scan_worksheets(path: str, reporter: Reporter) -> List[SheetChoice]:
+    """只在整表模式探测空表。保留公式，避免无缓存公式被判为空白。"""
+    choices = []
+    with io_guard(path):
+        if is_xls_file(path):
+            with _open_xls(path) as book:
+                for name in book.sheet_names():
+                    reporter.check_cancel()
+                    sheet = book.sheet_by_name(name)
+                    empty = not any(str(v).strip() for i in range(sheet.nrows)
+                                    for v in sheet.row_values(i))
+                    choices.append(SheetChoice(name, bool(sheet.visibility), empty))
+                    book.unload_sheet(name)
+        else:
+            with xlsx_input(path) as src, closing(openpyxl.load_workbook(
+                src, read_only=True, data_only=False, keep_links=False
+            )) as book:
+                for ws in book.worksheets:
+                    reporter.check_cancel()
+                    ws.reset_dimensions()
+                    empty = True
+                    for row in ws.values:
+                        if any(v is not None and str(v).strip() for v in row):
+                            empty = False
+                            break
+                    choices.append(SheetChoice(ws.title, ws.sheet_state != "visible", empty))
+    return choices
+
+
+def _copy_xls_sheet(sheet, dst, datemode, reporter):
+    rows = 0
+    for r in range(sheet.nrows):
+        if r % 256 == 0:
+            reporter.check_cancel()
+        populated = False
+        for c, cell in enumerate(sheet.row(r)):
+            if cell.ctype in (xlrd.XL_CELL_EMPTY, xlrd.XL_CELL_BLANK):
+                continue
+            value = cell.value
+            if cell.ctype == xlrd.XL_CELL_DATE:
+                value = xlrd.xldate_as_datetime(value, datemode)
+            elif cell.ctype == xlrd.XL_CELL_BOOLEAN:
+                value = bool(value)
+            elif cell.ctype == xlrd.XL_CELL_ERROR:
+                value = xlrd.error_text_from_code.get(value, "#VALUE!")
+            out = dst.cell(r + 1, c + 1, value)
+            if cell.ctype == xlrd.XL_CELL_TEXT:
+                out.data_type = "s"
+            populated = True
+        rows += populated
+    return rows
+
+
+def _copy_worksheet(src, dst, overrides, reporter):
+    copy_sheet_view(src, dst)
+    dst.sheet_view.showGridLines = src.sheet_view.showGridLines
+    copy_column_widths(src, dst)
+    for row in src.row_dimensions:
+        copy_row_height(src, dst, row, row)
+    rows = set()
+    styles = {}
+    # 遍历已实例化单元格，避免远端样式把稀疏表扩展成巨大的矩形。
+    for index, (pos, cell) in enumerate(src._cells.items()):
+        if index % 2048 == 0:
+            reporter.check_cancel()
+        out = dst.cell(*pos)
+        value, _ = sanitize_cell_value(overrides.get(pos, cell.value))
+        out.value = value
+        if isinstance(value, str) and cell.data_type != "e":
+            out.data_type = "s"
+        # 跨工作簿首次逐项注册样式，之后只复用目标簿内部的样式索引。
+        if cell.has_style:
+            key = cell.style_id
+            if key not in styles:
+                copy_cell_style(cell, out)
+                styles[key] = copy(out._style)
+            else:
+                out._style = copy(styles[key])
+        if out.value is not None:
+            rows.add(pos[0])
+    copy_merged_ranges(src, dst, 1, src.max_row, 1)
+    return len(rows)
+
+
+def _split_worksheets(options, source, _sheet_name, reporter):
+    names = options.selected_sheets
+    if names is None:
+        names = [s.name for s in scan_worksheets(source, reporter) if s.recommended]
+    if not names:
+        raise PrismSheetError("请至少勾选一张工作表")
+    if isinstance(names, str) or len(set(names)) != len(names):
+        raise PrismSheetError("工作表列表无效或包含重复名称")
+    result = SplitResult(groups=len(names))
+    legacy = is_xls_file(source)
+    reporter.check_cancel()
+    with io_guard(source), (_open_xls(source) if legacy else closing(load_workbook(source))) as book:
+        available = book.sheet_names() if legacy else [ws.title for ws in book.worksheets]
+        for name in names:
+            if name not in available:
+                raise ExcelFileError(f"未找到工作表「{name}」，请重新读取")
+        for index, name in enumerate(names, 1):
+            reporter.check_cancel()
+            audit = inspect_and_resolve_sheet(source, name, policy=options.formula_policy, reporter=reporter)
+            result.warnings.extend(audit.warnings)
+            target = os.path.join(options.output_dir, f"{index}.xlsx")
+            with closing(Workbook()) as out:
+                dst = out.active
+                dst.title = name
+                if legacy:
+                    rows = _copy_xls_sheet(book.sheet_by_name(name), dst, book.datemode, reporter)
+                    book.unload_sheet(name)
+                else:
+                    out.loaded_theme = book.loaded_theme
+                    rows = _copy_worksheet(book[name], dst, audit.overrides, reporter)
+                reporter.check_cancel()
+                save_workbook(out, target)
+            result.outputs.append(target)
+            result.rows_by_group[name] = rows
+            result.rows_total += rows
+            reporter.info(f"[{index}/{len(names)}] 工作表「{name}」已生成")
+            reporter.step(index, len(names))
+    return result
+
+
 def _resolve_split_target(
     path: str,
     protected: List[str],
@@ -231,7 +386,7 @@ def _resolve_split_target(
     if os.path.basename(target) != filename:
         wanted = os.path.normcase(os.path.abspath(path))
         if any(os.path.normcase(os.path.abspath(p)) == wanted for p in written):
-            reporter.warn(f"列值「{key}」清洗后与本次已输出的文件重名，已输出为 {os.path.basename(target)}")
+            reporter.warn(f"「{key}」清洗后与本次已输出的文件重名，已输出为 {os.path.basename(target)}")
         else:
             reporter.warn(f"目标文件「{filename}」已存在，为避免覆盖已输出为 {os.path.basename(target)}")
     return target

@@ -13,7 +13,7 @@ from core.excel_guard import (
     detect_header_row,
     inspect_split_column,
 )
-from core.splitter import SplitOptions, SplitResult, split_file
+from core.splitter import SplitOptions, SplitResult, split_file, scan_worksheets, SheetChoice
 
 from .base import BaseWorker
 
@@ -30,6 +30,17 @@ class SheetScanWorker(BaseWorker):
         names = read_sheet_names(self.path)
         reporter.info(f"共 {len(names)} 个工作表")
         return names
+
+
+class WorksheetScanWorker(BaseWorker):
+    """整表拆分的勾选列表。"""
+
+    def __init__(self, path: str) -> None:
+        super().__init__()
+        self.path = path
+
+    def work(self, reporter: Reporter) -> List[SheetChoice]:
+        return scan_worksheets(self.path, reporter)
 
 
 class ColumnScanWorker(BaseWorker):
@@ -113,7 +124,7 @@ class SplitPreviewWorker(BaseWorker):
 
 
 class SplitWorker(BaseWorker):
-    """执行按列拆分。"""
+    """执行拆分。"""
 
     def __init__(self, options: SplitOptions, parent: Optional[object] = None) -> None:
         super().__init__(parent)
