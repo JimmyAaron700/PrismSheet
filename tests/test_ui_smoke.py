@@ -138,9 +138,9 @@ def test_window_and_theme(app, window) -> None:
     print("\n=== 主窗口与主题 ===")
     check(isinstance(window.tabs, WorkspaceTabs), "使用 M3 分段胶囊工作区切换器 WorkspaceTabs")
     check(isinstance(window.tabs.tabBar(), MaterialSegmentedBar), "顶部导航为 MaterialSegmentedBar")
-    check(window.tabs.count() == 3, "三个页签")
+    check(window.tabs.count() == 4, "四个页签")
     check(window.merge_tab is window.tabs.widget(0), "页签顺序：合并 → 拆分 → 重命名")
-    for index, name in enumerate(("合并", "拆分", "重命名")):
+    for index, name in enumerate(("合并", "拆分", "重命名", "两表比对")):
         window.tabs.setCurrentIndex(index)
         app.processEvents()
         check(window.tabs.currentIndex() == index, f"{name}页签可正常切换")
@@ -271,7 +271,7 @@ def test_theme_toggle_and_narrow_log_controls(app, window) -> None:
 def test_responsive_layout_and_theme_interactions(app, window) -> None:
     print("\n=== Bento 响应式布局 · 双主题 · 遮挡检查 ===")
     tabs = (("合并", window.merge_tab), ("拆分", window.split_tab),
-            ("整表拆分", window.split_tab), ("重命名", window.rename_tab))
+            ("整表拆分", window.split_tab), ("重命名", window.rename_tab), ("比对", window.pages["compare"]))
     for name, tab in tabs:
         check(tab.findChild(QScrollArea) is not None and hasattr(tab, "bento_grid"),
               f"{name}页使用复用 BentoGrid 与纵向滚动容器")
@@ -870,7 +870,7 @@ def test_workspace_extension(app) -> None:
     try:
         nav = window.tabs._navigation
         scroll = nav.horizontalScrollBar()
-        check(window.width() == 980 and scroll.isVisible(), "15 个页面仅导航行滚动，主窗口不被撑宽")
+        check(window.width() == 980 and scroll.isVisible(), "16 个页面仅导航行滚动，主窗口不被撑宽")
         shortcut = next(s for s in window.findChildren(QShortcut) if s.key().toString() == "Ctrl+1")
         shortcut.activated.emit()
         app.processEvents()
@@ -905,6 +905,44 @@ def test_workspace_extension(app) -> None:
         window.close()
     check(all(p.stopped and p.saved for p in window.pages.values() if isinstance(p, ProbePage)),
           "所有新增页面都参与关闭检查和配置保存")
+
+
+def test_compare(app, window, root):
+    import openpyxl
+    tab = window.pages["compare"]
+    shortcut = next(s for s in window.findChildren(QShortcut) if s.key().toString() == "Ctrl+4")
+    shortcut.activated.emit()
+    check(window.tabs.currentWidget() is tab, "Ctrl+4 打开两表比对")
+    files = []
+    for name, value in (("原表", 10), ("新表", 20)):
+        book = openpyxl.Workbook()
+        book.active.append(["标题"])
+        book.active.append(["编号", "地区", "金额"])
+        book.active.append(["0001", "上海", value])
+        files.append(os.path.join(root, name + ".xlsx"))
+        book.save(files[-1])
+        book.close()
+    tab.receive_paths(files)
+    tab.old.header.setValue(2)
+    tab.new.header.setValue(2)
+    check(pump(app, lambda: tab.keys.count() == 3), "两侧表头独立扫描并提取同名列")
+    check(not tab.run_button.isEnabled(), "未选关键字段不能执行")
+    for i in (0, 1):
+        tab.keys.item(i).setCheckState(Qt.Checked)
+    check(tab._options().fields == ("金额",), "组合键自动排除在比对字段之外")
+    tab._check_all(Qt.Unchecked)
+    check(not tab._options().fields, "取消全部字段可只看增删")
+    tab._check_all(Qt.Checked)
+    tab.run_button.click()
+    check(wait_idle(app, window) and os.path.isfile(tab.last_path), "比对任务后台生成报告")
+    book = openpyxl.load_workbook(tab.last_path)
+    check(list(book["变更"].values)[1] == ("0001", "上海", 3, 3, "金额", 10, 20), "比对报告保留行号及原值新值")
+    book.close()
+    tab.old.picker.set_file(files[0])
+    tab.old.picker.clear_file()
+    check(pump(app, lambda: not tab.scan_runner.busy) and not tab.keys.count()
+          and not tab.run_button.isEnabled(), "清空文件后丢弃过期扫描结果")
+    window.tabs.setCurrentIndex(0)
 
 
 def main() -> int:
@@ -954,6 +992,7 @@ def main() -> int:
         test_stale_scan_failure_is_ignored(app, window, root)
         test_scan_does_not_reset_progress(app, window, root)
         test_rename_flow(app, window, root)
+        test_compare(app, window, root)
 
         # 正常关闭：没有任务时立即返回
         check(window.close(), "空闲状态下可以正常关闭窗口")
